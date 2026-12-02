@@ -115,6 +115,19 @@ sudo wg-clients --config /path/to/settings.toml --check
 
 Existing unnamed peers appear under their assigned address. Names can contain 1–48 ASCII letters, numbers, spaces, hyphens, underscores, or periods. Details show the public key, endpoint, latest handshake, and received/transmitted bytes. Status refreshes every five seconds. A missing or old handshake alone does not indicate a configuration error; the client may be offline. Handshake and traffic counters reset when WireGuard restarts.
 
+The TUI uses a dark, high-contrast palette with distinct colors for each purpose:
+
+| Color | Meaning |
+| --- | --- |
+| Green | Enabled state, successful operations, and handshakes within the last three minutes. |
+| Amber | Older handshakes, rollback notices, warnings, and disable confirmations. |
+| Red | Errors, critical recovery messages, and delete confirmations. |
+| Violet | Client descriptions and the description editor. |
+| Blue / cyan | Addresses, connection details, navigation, and transmit counters. |
+| Muted gray | Disabled clients, missing handshakes, and secondary information. |
+
+Text labels remain visible alongside color. The selected row keeps its state and handshake colors, and a separate status panel highlights operation results. Handshake age is shown in seconds, minutes, hours, or days; the three-minute color threshold is a visual cue, not a connectivity test. Enabled means the peer is configured, not that its device is online. A terminal with true-color support displays the full palette. Printed client credentials remain plain text for copying.
+
 Creating, renaming, enabling, disabling, or deleting a client restarts the selected WireGuard interface and briefly interrupts its tunnels. Editing a description only updates metadata and does not restart WireGuard. The TUI may disconnect if your SSH connection uses that interface; reconnect after it comes back. Prefer a separate management connection when creating a client so its one-time output can be copied reliably.
 
 ### Client descriptions

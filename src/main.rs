@@ -5,8 +5,9 @@ use fs2::FileExt;
 use ipnet::{IpNet, Ipv4Net};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
-    style::{Color, Style},
-    widgets::{Block, Clear, Paragraph, Row, Table, TableState, Wrap},
+    style::{Color, Modifier, Style},
+    text::{Line, Span, Text},
+    widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState, Wrap},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -23,6 +24,105 @@ use zeroize::{Zeroize, Zeroizing};
 
 const NAME: &str = "# wg-tui-name: ";
 const OFF: &str = "# wg-tui-disabled: ";
+
+// Explicit foreground/background pairs keep semantic colors readable on both
+// light and dark terminal themes, including the selected row.
+const BACKGROUND: Color = Color::Rgb(11, 17, 29);
+const PANEL: Color = Color::Rgb(17, 24, 39);
+const SELECTED: Color = Color::Rgb(33, 53, 71);
+const TEXT: Color = Color::Rgb(229, 231, 235);
+const MUTED: Color = Color::Rgb(156, 163, 175);
+const BORDER: Color = Color::Rgb(71, 85, 105);
+const CYAN: Color = Color::Rgb(103, 232, 249);
+const BLUE: Color = Color::Rgb(147, 197, 253);
+const GREEN: Color = Color::Rgb(134, 239, 172);
+const AMBER: Color = Color::Rgb(253, 224, 71);
+const RED: Color = Color::Rgb(252, 165, 165);
+const VIOLET: Color = Color::Rgb(196, 181, 253);
+
+fn colored(text: impl Into<String>, color: Color) -> Span<'static> {
+    Span::styled(text.into(), Style::default().fg(color))
+}
+fn bold(text: impl Into<String>, color: Color) -> Span<'static> {
+    Span::styled(
+        text.into(),
+        Style::default().fg(color).add_modifier(Modifier::BOLD),
+    )
+}
+fn panel(title: &str, accent: Color) -> Block<'_> {
+    Block::bordered()
+        .title(title)
+        .style(Style::default().bg(PANEL).fg(TEXT))
+        .border_style(Style::default().fg(BORDER))
+        .title_style(Style::default().fg(accent).add_modifier(Modifier::BOLD))
+}
+
+enum Tone {
+    Info,
+    Success,
+    Warning,
+    Error,
+    Critical,
+}
+struct Status {
+    text: String,
+    tone: Tone,
+}
+impl Status {
+    fn success(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            tone: Tone::Success,
+        }
+    }
+    fn error(error: &anyhow::Error) -> Self {
+        let text = format!("Error: {error:#}");
+        let tone = if text.contains("CRITICAL:") {
+            Tone::Critical
+        } else if text.contains("rolled back") {
+            Tone::Warning
+        } else {
+            Tone::Error
+        };
+        Self { text, tone }
+    }
+    fn color(&self) -> Color {
+        match self.tone {
+            Tone::Info => BLUE,
+            Tone::Success => GREEN,
+            Tone::Warning => AMBER,
+            Tone::Error | Tone::Critical => RED,
+        }
+    }
+    fn label(&self) -> &str {
+        match self.tone {
+            Tone::Info => "Status",
+            Tone::Success => "Success",
+            Tone::Warning => "Notice",
+            Tone::Error => "Error",
+            Tone::Critical => "CRITICAL · recovery needed",
+        }
+    }
+}
+
+fn handshake_color(enabled: bool, age: Option<u64>) -> Color {
+    match (enabled, age) {
+        (false, _) | (_, None) => MUTED,
+        (true, Some(0..=180)) => GREEN,
+        _ => AMBER,
+    }
+}
+fn age_label(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds}s ago")
+    } else if seconds < 3600 {
+        format!("{}m ago", seconds / 60)
+    } else if seconds < 86400 {
+        format!("{}h ago", seconds / 3600)
+    } else {
+        format!("{}d ago", seconds / 86400)
+    }
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -534,6 +634,7 @@ fn create(
 struct Stats {
     endpoint: String,
     handshake: String,
+    handshake_age: Option<u64>,
     transfer: String,
 }
 fn stats(settings: &Settings) -> Result<HashMap<String, Stats>> {
@@ -552,11 +653,11 @@ fn stats(settings: &Settings) -> Result<HashMap<String, Stats>> {
                 "latest-handshakes" => {
                     let timestamp = parts[1].parse::<u64>().unwrap_or(0);
                     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-                    entry.handshake = if timestamp == 0 {
-                        "never".into()
-                    } else {
-                        format!("{}s ago", now.saturating_sub(timestamp))
-                    };
+                    entry.handshake_age = (timestamp != 0).then(|| now.saturating_sub(timestamp));
+                    entry.handshake = entry
+                        .handshake_age
+                        .map(age_label)
+                        .unwrap_or_else(|| "never".into());
                 }
                 _ if parts.len() >= 3 => {
                     entry.transfer = format!("{} / {}", bytes(parts[1]), bytes(parts[2]))
@@ -584,7 +685,7 @@ struct App {
     metadata: MetadataSnapshot,
     state: TableState,
     stats: HashMap<String, Stats>,
-    status: String,
+    status: Status,
 }
 impl App {
     fn load(settings: Settings) -> Result<Self> {
@@ -600,7 +701,10 @@ impl App {
             metadata,
             state: TableState::default().with_selected(Some(0)),
             stats,
-            status: "Ready. Changes restart WireGuard and briefly interrupt tunnels.".into(),
+            status: Status {
+                text: "Ready. Peer changes restart WireGuard; description edits do not.".into(),
+                tone: Tone::Info,
+            },
         })
     }
     fn refresh(&mut self) -> Result<()> {
@@ -637,44 +741,72 @@ impl App {
         Ok(())
     }
     fn draw(&mut self, frame: &mut ratatui::Frame, prompt: Option<&str>) {
+        frame.render_widget(
+            Block::default().style(Style::default().bg(BACKGROUND).fg(TEXT)),
+            frame.area(),
+        );
         let areas = Layout::vertical([
             Constraint::Length(3),
-            Constraint::Min(4),
-            Constraint::Length(5),
-            Constraint::Length(5),
-            Constraint::Length(3),
+            Constraint::Min(5),
+            Constraint::Length(4),
+            Constraint::Length(4),
+            Constraint::Length(4),
+            Constraint::Length(1),
         ])
         .split(frame.area());
+        let enabled = self.config.peers.iter().filter(|peer| peer.enabled).count();
         frame.render_widget(
-            Paragraph::new(format!(
-                "WireGuard clients · {} · {} profiles · {}",
-                self.settings.interface,
-                self.config.peers.len(),
-                self.settings.endpoint
-            ))
-            .block(Block::bordered()),
+            Paragraph::new(Line::from(vec![
+                bold(" WireGuard clients ", CYAN),
+                bold(format!(" {} ", self.settings.interface), TEXT),
+                colored(" · ", MUTED),
+                colored(format!("{enabled} enabled"), GREEN),
+                colored(
+                    format!(" / {} disabled", self.config.peers.len() - enabled),
+                    MUTED,
+                ),
+                colored(" · ", MUTED),
+                colored(self.settings.endpoint.clone(), BLUE),
+            ]))
+            .block(panel("Client manager", CYAN)),
             areas[0],
         );
-        let rows = self.config.peers.iter().map(|p| {
-            let stat = self.stats.get(&p.key());
+        let rows = self.config.peers.iter().map(|peer| {
+            let stat = self.stats.get(&peer.key());
+            let foreground = if peer.enabled { TEXT } else { MUTED };
+            let transfer = stat.and_then(|s| s.transfer.split_once(" / "));
             Row::new(vec![
-                p.name(),
-                p.field("AllowedIPs").unwrap_or_default(),
-                if p.enabled { "enabled" } else { "disabled" }.into(),
-                stat.map(|s| s.handshake.clone())
-                    .unwrap_or_else(|| "—".into()),
-                stat.map(|s| s.transfer.clone())
-                    .unwrap_or_else(|| "—".into()),
+                Cell::from(bold(peer.name(), foreground)),
+                Cell::from(colored(
+                    peer.field("AllowedIPs").unwrap_or_default(),
+                    if peer.enabled { BLUE } else { MUTED },
+                )),
+                Cell::from(bold(
+                    if peer.enabled { "enabled" } else { "disabled" },
+                    if peer.enabled { GREEN } else { MUTED },
+                )),
+                Cell::from(colored(
+                    stat.map(|s| s.handshake.as_str()).unwrap_or("—"),
+                    handshake_color(peer.enabled, stat.and_then(|s| s.handshake_age)),
+                )),
+                Cell::from(match transfer {
+                    Some((rx, tx)) => Line::from(vec![
+                        colored(rx, if peer.enabled { GREEN } else { MUTED }),
+                        colored(" / ", MUTED),
+                        colored(tx, if peer.enabled { CYAN } else { MUTED }),
+                    ]),
+                    None => Line::from(colored("—", MUTED)),
+                }),
             ])
         });
         let table = Table::new(
             rows,
             [
-                Constraint::Percentage(25),
-                Constraint::Percentage(25),
-                Constraint::Length(10),
-                Constraint::Length(15),
-                Constraint::Min(12),
+                Constraint::Percentage(23),
+                Constraint::Percentage(23),
+                Constraint::Length(9),
+                Constraint::Length(11),
+                Constraint::Min(16),
             ],
         )
         .header(
@@ -685,61 +817,84 @@ impl App {
                 "Handshake",
                 "RX / TX",
             ])
-            .style(Style::default().fg(Color::Cyan)),
+            .style(
+                Style::default()
+                    .fg(CYAN)
+                    .bg(SELECTED)
+                    .add_modifier(Modifier::BOLD),
+            ),
         )
-        .block(Block::bordered())
-        .row_highlight_style(Style::default().bg(Color::DarkGray))
+        .block(panel("Peers · green recent handshake · yellow older", CYAN))
+        .row_highlight_style(Style::default().bg(SELECTED).add_modifier(Modifier::BOLD))
         .highlight_symbol("› ");
         frame.render_stateful_widget(table, areas[1], &mut self.state);
-        let description = self
-            .state
-            .selected()
-            .and_then(|i| self.config.peers.get(i))
+        let selected = self.state.selected().and_then(|i| self.config.peers.get(i));
+        let description = selected
             .map(|peer| self.metadata.data.description(&peer.key()))
             .unwrap_or("");
         frame.render_widget(
             Paragraph::new(if description.is_empty() {
-                "(No description · press c to add one)"
+                colored("No description · press c to add one", MUTED)
             } else {
-                description
+                colored(description, TEXT)
             })
             .wrap(Wrap { trim: false })
-            .block(Block::bordered().title("Description · c to edit")),
+            .block(panel("Description · c to edit", VIOLET)),
             areas[2],
         );
-        let detail = self
-            .state
-            .selected()
-            .and_then(|i| self.config.peers.get(i))
-            .map(|p| {
-                format!(
-                    "Public key: {}\nEndpoint: {}\n{}",
-                    p.key(),
-                    self.stats
-                        .get(&p.key())
-                        .map(|s| s.endpoint.as_str())
-                        .unwrap_or("—"),
-                    self.status
-                )
-            })
-            .unwrap_or_else(|| self.status.clone());
+        let details = if let Some(peer) = selected {
+            vec![
+                Line::from(vec![bold("Public key  ", BLUE), colored(peer.key(), MUTED)]),
+                Line::from(vec![
+                    bold("Endpoint    ", BLUE),
+                    colored(
+                        self.stats
+                            .get(&peer.key())
+                            .map(|s| s.endpoint.as_str())
+                            .unwrap_or("—"),
+                        TEXT,
+                    ),
+                ]),
+            ]
+        } else {
+            vec![Line::from(colored("No client selected", MUTED))]
+        };
         frame.render_widget(
-            Paragraph::new(prompt.unwrap_or(&detail))
+            Paragraph::new(details)
                 .wrap(Wrap { trim: false })
-                .block(Block::bordered().title(if prompt.is_some() {
-                    "Input · Enter accepts · Esc cancels"
-                } else {
-                    "Details"
-                })),
+                .block(panel("Connection details", BLUE)),
             areas[3],
         );
+        let status_color = self.status.color();
         frame.render_widget(
-            Paragraph::new(
-                "↑/↓ select  n new  r rename  c describe  e toggle  d delete  F5 refresh  q quit",
-            )
-            .wrap(Wrap { trim: true })
-            .block(Block::bordered()),
+            Paragraph::new(bold(self.status.text.clone(), status_color))
+                .wrap(Wrap { trim: false })
+                .block(
+                    panel(self.status.label(), status_color)
+                        .border_style(Style::default().fg(status_color)),
+                ),
             areas[4],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                bold(" ↑↓ ", CYAN),
+                colored("select  ", MUTED),
+                bold("n ", GREEN),
+                colored("new  ", TEXT),
+                bold("r ", CYAN),
+                colored("rename  ", TEXT),
+                bold("c ", VIOLET),
+                colored("describe  ", TEXT),
+                bold("e ", AMBER),
+                colored("toggle  ", TEXT),
+                bold("d ", RED),
+                colored("delete  ", TEXT),
+                bold("F5 ", CYAN),
+                colored("refresh  ", TEXT),
+                bold("q ", MUTED),
+                colored("quit", TEXT),
+            ])),
+            areas[5],
         );
         if let Some(prompt) = prompt {
             let screen = frame.area();
@@ -749,11 +904,34 @@ impl App {
                 screen.width.saturating_sub(2),
                 screen.height.saturating_sub(2),
             );
+            let (label, input) = prompt.split_once('\n').unwrap_or((prompt, ""));
+            let (accent, title) = if label.starts_with("DELETE ") {
+                (RED, "Delete client · Enter confirms · Esc cancels")
+            } else if label.starts_with("DISABLE ") {
+                (AMBER, "Disable client · Enter confirms · Esc cancels")
+            } else if label.starts_with("ENABLE ") {
+                (GREEN, "Enable client · Enter confirms · Esc cancels")
+            } else if label.to_lowercase().contains("description") {
+                (
+                    VIOLET,
+                    "Description · Enter saves · Esc cancels · Ctrl+U clears",
+                )
+            } else {
+                (
+                    CYAN,
+                    "Client name · Enter saves · Esc cancels · Ctrl+U clears",
+                )
+            };
+            let content = Text::from(vec![
+                Line::from(bold(label, accent)),
+                Line::default(),
+                Line::from(colored(input, TEXT)),
+            ]);
             frame.render_widget(Clear, popup);
             frame.render_widget(
-                Paragraph::new(prompt)
+                Paragraph::new(content)
                     .wrap(Wrap { trim: false })
-                    .block(Block::bordered().title("Enter saves · Esc cancels · Ctrl+U clears")),
+                    .block(panel(title, accent).border_style(Style::default().fg(accent))),
                 popup,
             );
         }
@@ -809,7 +987,7 @@ impl App {
             if last_refresh.elapsed() > Duration::from_secs(5) {
                 match stats(&self.settings) {
                     Ok(s) => self.stats = s,
-                    Err(e) => self.status = e.to_string(),
+                    Err(e) => self.status = Status::error(&e),
                 }
                 last_refresh = std::time::Instant::now();
             }
@@ -837,7 +1015,7 @@ impl App {
                     }
                     KeyCode::F(5) => {
                         self.refresh()?;
-                        self.status = "Refreshed.".into();
+                        self.status = Status::success("Refreshed.");
                     }
                     KeyCode::Char('c') if selected < self.config.peers.len() => {
                         let public_key = self.config.peers[selected].key();
@@ -847,7 +1025,7 @@ impl App {
                             let mut data = self.metadata.data.clone();
                             data.clients.entry(public_key).or_default().description = description;
                             self.save_metadata(data)?;
-                            self.status = "Description saved.".into();
+                            self.status = Status::success("Description saved.");
                         }
                     }
                     KeyCode::Char('r') if selected < self.config.peers.len() => {
@@ -872,7 +1050,7 @@ impl App {
                                 &self.metadata.data,
                             )?;
                             self.refresh()?;
-                            self.status = "Client renamed; WireGuard restarted.".into();
+                            self.status = Status::success("Client renamed; WireGuard restarted.");
                         }
                     }
                     KeyCode::Char('e') | KeyCode::Char('d')
@@ -905,7 +1083,9 @@ impl App {
                                 &self.metadata.data,
                             )?;
                             self.refresh()?;
-                            self.status = format!("{action} completed; WireGuard restarted.");
+                            self.status = Status::success(format!(
+                                "{action} completed; WireGuard restarted."
+                            ));
                         }
                     }
                     _ => (),
@@ -913,7 +1093,7 @@ impl App {
                 Ok(())
             })();
             if let Err(e) = result {
-                self.status = format!("Error: {e:#}");
+                self.status = Status::error(&e);
             }
             if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
                 return Ok(None);
@@ -942,7 +1122,7 @@ impl App {
                         Ok(credentials) => {
                             return Ok(Some(credentials));
                         }
-                        Err(e) => self.status = format!("Error: {e:#}"),
+                        Err(e) => self.status = Status::error(&e),
                     }
                 }
             }
@@ -1012,7 +1192,7 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 app.refresh()?;
-                app.status = "Client created. Credentials were printed once.".into();
+                app.status = Status::success("Client created. Credentials were printed once.");
             }
         }
     }
