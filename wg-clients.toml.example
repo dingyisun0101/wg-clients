@@ -1,0 +1,4 @@
+interface = "wg0"
+endpoint = "vpn.example.com:51820"
+client_allowed_ips = "10.77.0.0/16"
+dns = ""

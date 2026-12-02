@@ -1,0 +1,18 @@
+[package]
+name = "wg-clients"
+version = "0.1.0"
+edition = "2021"
+description = "Small transactional WireGuard client manager"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+crossterm = "0.28"
+fs2 = "0.4"
+ipnet = "2"
+libc = "0.2"
+ratatui = "0.29"
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+toml = "0.8"
+zeroize = "1"

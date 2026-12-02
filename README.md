@@ -1,0 +1,210 @@
+# wg-clients
+
+A small Rust terminal application for managing clients on an existing Linux WireGuard server.
+
+- Browse existing peers, public keys, endpoints, handshakes, and traffic counters.
+- Create a named client with the next available IPv4 address.
+- Rename, disable, enable, or delete clients.
+- Apply changes automatically with a WireGuard restart, a private backup, and rollback on failure.
+- Print a complete new client configuration once for copying, without saving its private key.
+
+## Requirements
+
+- A Linux server using `wg-quick` and systemd, with a working `/etc/wireguard/INTERFACE.conf` and corresponding `wg-quick@INTERFACE` service.
+- Root access through `sudo` or a root login.
+- An interactive terminal; use `ssh -t` when connecting remotely.
+- Python 3 for the installer and integration tests.
+- A current stable Rust toolchain and a C toolchain when building from source. Rust is not needed when installing a compatible prebuilt binary.
+
+This application manages clients on an existing server. Set up the server, firewall, forwarding, and any router UDP port forwarding first. For automatic allocation, the interface must have an IPv4 subnet between /12 and /30. `SaveConfig=true` must be disabled because wg-quick would overwrite file edits during shutdown.
+
+## Install
+
+Clone the repository onto the WireGuard server:
+
+```sh
+git clone https://github.com/dingyisun0101/wg-clients.git
+cd wg-clients
+```
+
+Choose your real public WireGuard endpoint and the networks clients should route through the tunnel. The values below are examples; replace them for your deployment:
+
+```sh
+./install.sh \
+  --endpoint vpn.example.com:51820 \
+  --allowed-ips 10.77.0.0/16
+```
+
+The installer builds a release binary, installs it at `/usr/local/bin/wg-clients`, and creates `/etc/wireguard/wg-clients.toml` with mode 0600. It uses sudo for system writes when run as a regular user. Existing manager settings are preserved on subsequent runs. The selected server configuration is restricted to mode 0600 to protect its private key. Installation does not restart WireGuard.
+
+On Debian or Ubuntu, install build/runtime dependencies and install Rust if missing automatically:
+
+```sh
+./install.sh --install-deps \
+  --endpoint vpn.example.com:51820 \
+  --allowed-ips 10.77.0.0/16
+```
+
+`--install-deps` uses apt and downloads the official Rust installer from `sh.rustup.rs` if Cargo is missing. Run it as your regular user so Rust is installed in that user's account. On other distributions, install Python 3, WireGuard tools, systemd, Rust, and a C build toolchain using your normal package manager, then run the installer without that flag.
+
+Optional arguments:
+
+| Argument | Purpose |
+| --- | --- |
+| `--interface wg1` | Select an interface other than the default `wg0`. |
+| `--dns 1.1.1.1,1.0.0.1` | Include DNS server addresses in newly created profiles. |
+| `--binary /path/to/wg-clients` | Install a compatible executable without building or needing Rust. |
+| `--destdir /absolute/staging/path` | Stage files without sudo or live server checks; intended for packaging and installer tests. |
+| `--help` | Show installer options. |
+
+When settings already exist, command-line endpoint, routes, and DNS do not replace them. Edit the settings file to change those values. For a custom interface, pass the same `--interface` on upgrades.
+
+Verify and launch:
+
+```sh
+sudo wg-clients --check
+sudo wg-clients
+```
+
+From another machine:
+
+```sh
+ssh -t user@vpn.example.com 'sudo wg-clients'
+```
+
+## Configure
+
+Edit `/etc/wireguard/wg-clients.toml` with a root-capable editor. A placeholder example is included in `wg-clients.toml.example`:
+
+```toml
+interface = "wg0"
+endpoint = "vpn.example.com:51820"
+client_allowed_ips = "10.77.0.0/16"
+dns = ""
+```
+
+| Setting | Meaning |
+| --- | --- |
+| `interface` | Existing server interface and wg-quick service to manage. |
+| `endpoint` | Public hostname or IP and UDP port clients use to reach the server. Bracket IPv6 addresses, for example `[2001:db8::1]:51820`. |
+| `client_allowed_ips` | Comma-separated routes installed on new clients. Match your intended VPN routing. |
+| `dns` | Optional comma-separated DNS server IP addresses; empty applies no DNS override. |
+
+The client address is allocated from the server interface's IPv4 subnet, excluding the server's addresses and all existing peer routes, including disabled peers. New clients inherit the server MTU when it is specified. A full tunnel also needs working forwarding/NAT and appropriate IPv6 handling; changing client routes alone does not configure those server features.
+
+Existing profiles keep their current settings. Changes to endpoint, routes, DNS, or MTU affect profiles created afterward. Restart the TUI after editing manager settings. To use another settings file:
+
+```sh
+sudo wg-clients --config /path/to/settings.toml
+sudo wg-clients --config /path/to/settings.toml --check
+```
+
+## Manage clients
+
+| Key | Action |
+| --- | --- |
+| Up/Down or j/k | Select a client. |
+| n | Create a client; enter a unique name. |
+| r | Rename the selected client. |
+| e | Enable or disable the selected client; type the displayed confirmation word. |
+| d | Delete the selected client; type `DELETE` to confirm. |
+| F5 | Reread server configuration and peer status. |
+| q or Esc | Quit; Esc also cancels a prompt. |
+
+Existing unnamed peers appear under their assigned address. Names can contain 1–48 ASCII letters, numbers, spaces, hyphens, underscores, or periods. Details show the public key, endpoint, latest handshake, and received/transmitted bytes. Status refreshes every five seconds. A missing or old handshake alone does not indicate a configuration error; the client may be offline. Handshake and traffic counters reset when WireGuard restarts.
+
+Every successful change, including a rename, restarts the selected WireGuard interface and briefly interrupts its tunnels. The TUI may disconnect if your SSH connection uses that interface; reconnect after it comes back. Prefer a separate management connection when creating a client so its one-time output can be copied reliably.
+
+### Copy a new profile
+
+After creation succeeds, the program leaves the TUI and prints a complete WireGuard configuration once. Copy everything from `[Interface]` through the end into a private client file such as `laptop.conf`. Import that file using your client's WireGuard application, or activate it with wg-quick on a supported client. Press Enter in the server terminal to resume the manager.
+
+The manager does not save the new client private key and cannot redisplay it. Terminal scrollback or terminal recording can retain the printed text. If the profile is lost, delete that client and create a replacement. If the SSH session disconnects before you can copy the credentials, reconnect and use the same replacement procedure.
+
+Disabling a client preserves its public-key configuration and address reservation as marked comments in the server file. Re-enabling restores access using the same client credentials. Deleting removes its current access and releases its address for reuse. Existing client private keys cannot be recovered from a server's public-key-only peer configuration.
+
+## Backups and recovery
+
+Before applying a change, the manager checks for external file changes and differences between configured/live peers. It serializes its own writes with `/run/lock/wg-clients.lock`, checks wg-quick syntax, saves the previous config, atomically replaces the file, restarts the service, and verifies live peer keys and routes. If restart or verification fails, it restores the previous file and attempts to restart that configuration. Rapid user-initiated restarts reset the selected service's systemd failure/rate-limit state so recovery can run.
+
+For `wg0`, the previous config is `/etc/wireguard/wg0.conf.wg-clients.bak`. Other interfaces use the same filename pattern. This single mode-0600 backup is replaced by the next change. It contains server key material and may contain historical peer access data; protect it like the server configuration. A hard shutdown between file replacement and service activation can still require manual recovery.
+
+| Problem | What to do |
+| --- | --- |
+| `Run with sudo` | Start with `sudo wg-clients`. |
+| `Interactive terminal required` | Use a normal terminal and `ssh -t` for remote sessions. |
+| `SaveConfig=true` | Disable that setting in the server config and reconcile the file with live state before using the manager. |
+| `Config changed externally` | Press F5, review the updated profiles, and retry. |
+| `Live peers differ from the config` | Reconcile changes made by another tool before retrying. Preserve any live peers you want to keep. |
+| Another manager is applying a change | Wait for the other operation to finish, then retry. |
+| `Client subnet is full` | Remove an unused client or expand the server subnet deliberately. |
+| Restart failed and was rolled back | The previous configuration was restored; review the service failure before retrying. |
+| `CRITICAL` recovery failure | Check the config/backup and service state manually before further edits. |
+
+Useful diagnostics, replacing `wg0` if necessary:
+
+```sh
+sudo wg-clients --check
+sudo systemctl status wg-quick@wg0 --no-pager
+sudo journalctl -u wg-quick@wg0 -n 50 --no-pager
+sudo wg show wg0
+```
+
+If manual restoration is needed, inspect the backup privately, then restore it and restart:
+
+```sh
+sudo install -m 0600 /etc/wireguard/wg0.conf.wg-clients.bak /etc/wireguard/wg0.conf
+sudo systemctl reset-failed wg-quick@wg0
+sudo systemctl restart wg-quick@wg0
+sudo wg-clients --check
+```
+
+This restores the previous peer list; a previously removed peer may regain access. Existing WireGuard tools do not share the manager's lock, so avoid simultaneous edits.
+
+## Build and test
+
+```sh
+cargo fmt -- --check
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --locked --release
+python3 tests/install.py ./target/release/wg-clients
+```
+
+Build a static binary for an x86-64 Linux server without Rust installed:
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo build --locked --release --target x86_64-unknown-linux-musl
+```
+
+Copy that binary and `install.sh` to the server, then use `./install.sh --binary ./wg-clients ...`. `--install-deps` can supply runtime dependencies without installing Rust when `--binary` is given.
+
+The root integration check creates disposable `wgctest` and `wgctestc` interfaces and removes them afterward. It exercises the TUI, one-time output, a real handshake, successful mutations, restart rollback, and external-change rejection. Run it on a Linux system with wg-quick and systemd, where those interface names and `198.18.99.0/24` are unused:
+
+```sh
+sudo python3 tests/integration.py ./target/release/wg-clients
+```
+
+IPv6 routes on existing peers are preserved, but automatic new-client allocation currently assigns IPv4 only. The manager supports standard wg-quick configuration files; it does not manage container dashboards, network-manager-owned configurations, firewall rules, or client applications.
+
+## Upgrade or uninstall
+
+Pull updates and rerun the installer; existing settings are preserved:
+
+```sh
+git pull --ff-only
+./install.sh
+```
+
+Pass `--interface NAME` when upgrading a custom interface. To uninstall the application:
+
+```sh
+sudo rm /usr/local/bin/wg-clients
+```
+
+This leaves WireGuard, all existing peers, manager settings, and backups intact. Remove `/etc/wireguard/wg-clients.toml` separately if no longer needed. Do not remove the server configuration to uninstall this application.
+
+## Keep credentials private
+
+This repository contains source code and placeholder settings. Keep real server configurations, client profiles, private keys, backups, and terminal logs outside the repository. Git ignores common credential file types and the local `wg-clients.toml` settings file. These ignore rules are a safeguard; review staged changes before publishing. New private keys exist in process memory and printed output, and the program disables its core dumps.

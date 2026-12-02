@@ -1,0 +1,17 @@
+/target/
+__pycache__/
+*.pyc
+.env
+.env.*
+*.conf
+*.conf.*
+*.key
+*.pem
+*.log
+*.tar
+*.tar.gz
+*.zip
+/wg-clients.toml
+/.remote-build-path
+/clients/
+/profiles/
