@@ -15,3 +15,5 @@ __pycache__/
 /.remote-build-path
 /clients/
 /profiles/
+*.clients.toml
+*.clients.toml.*

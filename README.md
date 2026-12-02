@@ -5,6 +5,7 @@ A small Rust terminal application for managing clients on an existing Linux Wire
 - Browse existing peers, public keys, endpoints, handshakes, and traffic counters.
 - Create a named client with the next available IPv4 address.
 - Rename, disable, enable, or delete clients.
+- Add a description to each client, stored alongside the server configuration.
 - Apply changes automatically with a WireGuard restart, a private backup, and rollback on failure.
 - Print a complete new client configuration once for copying, without saving its private key.
 
@@ -104,8 +105,9 @@ sudo wg-clients --config /path/to/settings.toml --check
 | Key | Action |
 | --- | --- |
 | Up/Down or j/k | Select a client. |
-| n | Create a client; enter a unique name. |
+| n | Create a client; enter a unique name and an optional description. |
 | r | Rename the selected client. |
+| c | Edit the selected client's description; Enter saves, Ctrl+U clears, Esc cancels. |
 | e | Enable or disable the selected client; type the displayed confirmation word. |
 | d | Delete the selected client; type `DELETE` to confirm. |
 | F5 | Reread server configuration and peer status. |
@@ -113,7 +115,15 @@ sudo wg-clients --config /path/to/settings.toml --check
 
 Existing unnamed peers appear under their assigned address. Names can contain 1–48 ASCII letters, numbers, spaces, hyphens, underscores, or periods. Details show the public key, endpoint, latest handshake, and received/transmitted bytes. Status refreshes every five seconds. A missing or old handshake alone does not indicate a configuration error; the client may be offline. Handshake and traffic counters reset when WireGuard restarts.
 
-Every successful change, including a rename, restarts the selected WireGuard interface and briefly interrupts its tunnels. The TUI may disconnect if your SSH connection uses that interface; reconnect after it comes back. Prefer a separate management connection when creating a client so its one-time output can be copied reliably.
+Creating, renaming, enabling, disabling, or deleting a client restarts the selected WireGuard interface and briefly interrupts its tunnels. Editing a description only updates metadata and does not restart WireGuard. The TUI may disconnect if your SSH connection uses that interface; reconnect after it comes back. Prefer a separate management connection when creating a client so its one-time output can be copied reliably.
+
+### Client descriptions
+
+The description panel shows the selected client's notes. Descriptions are optional, single-line Unicode text up to 240 characters. Press `c` to edit the current description, use Backspace to edit from the end or Ctrl+U to clear it, and press Enter to save. An empty value clears the description.
+
+For `/etc/wireguard/wg0.conf`, descriptions are stored in `/etc/wireguard/wg0.clients.toml` with mode 0600. Other interfaces use `INTERFACE.clients.toml` in the same directory. The first interactive launch creates empty description entries for existing clients; `--check` remains read-only. Entries are keyed by public key so descriptions survive renaming, enabling, and disabling. Deleting a client removes its current description entry. The metadata contains descriptions and public keys, with no client private keys, and is not included in the printed client profile.
+
+You can edit the metadata privately in an editor and press F5 to reload it. Keep the public-key table names intact. Metadata changes made outside the TUI are detected before a save or peer change; refresh and retry instead of overwriting them. Like server-config edits, avoid simultaneous metadata edits. Descriptions for clients removed outside the manager are pruned on the next interactive startup or successful metadata/peer save.
 
 ### Copy a new profile
 
@@ -129,12 +139,16 @@ Before applying a change, the manager checks for external file changes and diffe
 
 For `wg0`, the previous config is `/etc/wireguard/wg0.conf.wg-clients.bak`. Other interfaces use the same filename pattern. This single mode-0600 backup is replaced by the next change. It contains server key material and may contain historical peer access data; protect it like the server configuration. A hard shutdown between file replacement and service activation can still require manual recovery.
 
+Description updates also keep a private backup at `/etc/wireguard/wg0.clients.toml.bak`. Peer changes save the metadata before restarting WireGuard and restore the previous metadata if activation fails. Each file is replaced atomically; a hard shutdown between the two file replacements may require reconciling metadata with the server config manually. If restoring a server-config backup, restore its corresponding metadata backup when appropriate to recover descriptions for restored peers. Metadata backups may retain descriptions of deleted clients.
+
 | Problem | What to do |
 | --- | --- |
 | `Run with sudo` | Start with `sudo wg-clients`. |
 | `Interactive terminal required` | Use a normal terminal and `ssh -t` for remote sessions. |
 | `SaveConfig=true` | Disable that setting in the server config and reconcile the file with live state before using the manager. |
 | `Config changed externally` | Press F5, review the updated profiles, and retry. |
+| `Client descriptions changed externally` | Press F5 to reload metadata before saving again. |
+| Invalid client metadata TOML | Correct the metadata file or restore its `.bak` before restarting the TUI. |
 | `Live peers differ from the config` | Reconcile changes made by another tool before retrying. Preserve any live peers you want to keep. |
 | Another manager is applying a change | Wait for the other operation to finish, then retry. |
 | `Client subnet is full` | Remove an unused client or expand the server subnet deliberately. |
@@ -180,7 +194,7 @@ cargo build --locked --release --target x86_64-unknown-linux-musl
 
 Copy that binary and `install.sh` to the server, then use `./install.sh --binary ./wg-clients ...`. `--install-deps` can supply runtime dependencies without installing Rust when `--binary` is given.
 
-The root integration check creates disposable `wgctest` and `wgctestc` interfaces and removes them afterward. It exercises the TUI, one-time output, a real handshake, successful mutations, restart rollback, and external-change rejection. Run it on a Linux system with wg-quick and systemd, where those interface names and `198.18.99.0/24` are unused:
+The root integration check creates disposable `wgctest` and `wgctestc` interfaces and removes them afterward. It exercises the TUI, one-time output, a real handshake, description editing without a restart, metadata persistence and rollback, successful mutations, and external-change rejection. Run it on a Linux system with wg-quick and systemd, where those interface names and `198.18.99.0/24` are unused:
 
 ```sh
 sudo python3 tests/integration.py ./target/release/wg-clients
@@ -203,8 +217,8 @@ Pass `--interface NAME` when upgrading a custom interface. To uninstall the appl
 sudo rm /usr/local/bin/wg-clients
 ```
 
-This leaves WireGuard, all existing peers, manager settings, and backups intact. Remove `/etc/wireguard/wg-clients.toml` separately if no longer needed. Do not remove the server configuration to uninstall this application.
+This leaves WireGuard, all existing peers, manager settings, descriptions, and backups intact. Remove `/etc/wireguard/wg-clients.toml` and the corresponding `INTERFACE.clients.toml` metadata and backup separately if no longer needed. Do not remove the server configuration to uninstall this application.
 
 ## Keep credentials private
 
-This repository contains source code and placeholder settings. Keep real server configurations, client profiles, private keys, backups, and terminal logs outside the repository. Git ignores common credential file types and the local `wg-clients.toml` settings file. These ignore rules are a safeguard; review staged changes before publishing. New private keys exist in process memory and printed output, and the program disables its core dumps.
+This repository contains source code and placeholder settings. Keep real server configurations, client profiles, private keys, descriptions, backups, and terminal logs outside the repository. Git ignores common credential file types, `*.clients.toml` metadata and backups, and the local `wg-clients.toml` settings file. These ignore rules are a safeguard; review staged changes before publishing. New private keys exist in process memory and printed output, and the program disables its core dumps.

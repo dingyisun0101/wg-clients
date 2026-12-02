@@ -4,13 +4,13 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use fs2::FileExt;
 use ipnet::{IpNet, Ipv4Net};
 use ratatui::{
-    layout::{Constraint, Layout},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Style},
-    widgets::{Block, Paragraph, Row, Table, TableState, Wrap},
+    widgets::{Block, Clear, Paragraph, Row, Table, TableState, Wrap},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, IsTerminal, Write},
     net::{IpAddr, Ipv4Addr},
@@ -68,6 +68,89 @@ impl Settings {
     }
     fn unit(&self) -> String {
         format!("wg-quick@{}.service", self.interface)
+    }
+    fn metadata_path(&self) -> PathBuf {
+        self.path().with_extension("clients.toml")
+    }
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ClientMetadata {
+    #[serde(default)]
+    description: String,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Metadata {
+    #[serde(default)]
+    clients: BTreeMap<String, ClientMetadata>,
+}
+impl Metadata {
+    fn reconcile(&mut self, config: &Config) {
+        let keys: HashSet<String> = config.peers.iter().map(Peer::key).collect();
+        self.clients.retain(|key, _| keys.contains(key));
+        for key in keys {
+            self.clients.entry(key).or_default();
+        }
+    }
+    fn description(&self, key: &str) -> &str {
+        self.clients
+            .get(key)
+            .map(|c| c.description.as_str())
+            .unwrap_or("")
+    }
+    fn render(&self) -> Result<String> {
+        for (key, client) in &self.clients {
+            ensure!(valid_key(key), "Invalid public key in client metadata");
+            validate_description(&client.description)?;
+        }
+        Ok(toml::to_string_pretty(self)?)
+    }
+}
+struct MetadataSnapshot {
+    original: Option<String>,
+    data: Metadata,
+}
+impl MetadataSnapshot {
+    fn load(path: &Path) -> Result<Self> {
+        let original = match fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("Cannot read client metadata"),
+        };
+        let data: Metadata = original
+            .as_deref()
+            .map(toml::from_str)
+            .transpose()
+            .context("Invalid client metadata TOML")?
+            .unwrap_or_default();
+        data.render()?;
+        Ok(Self { original, data })
+    }
+    fn ensure_current(&self, path: &Path) -> Result<()> {
+        ensure!(
+            Self::load(path)?.original == self.original,
+            "Client descriptions changed externally. Refresh and retry."
+        );
+        Ok(())
+    }
+    fn write(&self, path: &Path, data: &Metadata) -> Result<()> {
+        let text = data.render()?;
+        if let Some(original) = &self.original {
+            atomic_write(&path.with_extension("toml.bak"), original)?;
+        }
+        atomic_write(path, &text)
+    }
+    fn restore(&self, path: &Path) -> Result<()> {
+        if let Some(original) = &self.original {
+            atomic_write(path, original)
+        } else {
+            fs::remove_file(path)?;
+            File::open(path.parent().context("No metadata parent directory")?)?.sync_all()?;
+            Ok(())
+        }
     }
 }
 
@@ -324,7 +407,13 @@ fn restart(settings: &Settings) -> Result<()> {
     Ok(())
 }
 
-fn apply(settings: &Settings, original: &str, new: &Config) -> Result<()> {
+fn apply(
+    settings: &Settings,
+    original: &str,
+    new: &Config,
+    metadata: &MetadataSnapshot,
+    descriptions: &Metadata,
+) -> Result<()> {
     let _lock = lock()?;
     let current = Zeroizing::new(fs::read_to_string(settings.path())?);
     ensure!(
@@ -332,6 +421,7 @@ fn apply(settings: &Settings, original: &str, new: &Config) -> Result<()> {
         "Config changed externally. Refresh and retry."
     );
     let old = Config::parse(original)?;
+    metadata.ensure_current(&settings.metadata_path())?;
     ensure_runtime(settings, &old)?;
     let text = new.render();
     Config::parse(&text)?;
@@ -348,16 +438,30 @@ fn apply(settings: &Settings, original: &str, new: &Config) -> Result<()> {
         &settings.path().with_extension("conf.wg-clients.bak"),
         original,
     )?;
-    atomic_write(&settings.path(), &text)?;
-    let activation = restart(settings).and_then(|_| ensure_runtime(settings, new));
+    let mut descriptions = descriptions.clone();
+    descriptions.reconcile(new);
+    metadata.write(&settings.metadata_path(), &descriptions)?;
+    let activation = atomic_write(&settings.path(), &text)
+        .and_then(|_| restart(settings))
+        .and_then(|_| ensure_runtime(settings, new));
     if let Err(error) = activation {
+        let metadata_recovery = metadata.restore(&settings.metadata_path());
         atomic_write(&settings.path(), original)
             .context("CRITICAL: cannot restore config backup")?;
         restart(settings)
             .and_then(|_| ensure_runtime(settings, &old))
             .context("CRITICAL: original config restored but service recovery failed")?;
+        metadata_recovery
+            .context("CRITICAL: WireGuard recovered but client metadata recovery failed")?;
         bail!("Change failed and was rolled back: {error}");
     }
+    Ok(())
+}
+fn validate_description(description: &str) -> Result<()> {
+    ensure!(
+        description.chars().count() <= 240 && !description.chars().any(char::is_control),
+        "Description must be a single line of up to 240 characters"
+    );
     Ok(())
 }
 fn validate_name(name: &str) -> Result<()> {
@@ -371,8 +475,15 @@ fn validate_name(name: &str) -> Result<()> {
     );
     Ok(())
 }
-fn create(settings: &Settings, original: &str, name: &str) -> Result<Zeroizing<String>> {
+fn create(
+    settings: &Settings,
+    original: &str,
+    metadata: &MetadataSnapshot,
+    name: &str,
+    description: &str,
+) -> Result<Zeroizing<String>> {
     validate_name(name)?;
+    validate_description(description)?;
     let mut config = Config::parse(original)?;
     ensure!(
         !config.peers.iter().any(|p| p.name() == name),
@@ -408,7 +519,14 @@ fn create(settings: &Settings, original: &str, name: &str) -> Result<Zeroizing<S
         ),
         enabled: true,
     });
-    apply(settings, original, &config)?;
+    let mut descriptions = metadata.data.clone();
+    descriptions.clients.insert(
+        public.to_string(),
+        ClientMetadata {
+            description: description.to_owned(),
+        },
+    );
+    apply(settings, original, &config, metadata, &descriptions)?;
     Ok(credentials)
 }
 
@@ -463,6 +581,7 @@ struct App {
     settings: Settings,
     original: Zeroizing<String>,
     config: Config,
+    metadata: MetadataSnapshot,
     state: TableState,
     stats: HashMap<String, Stats>,
     status: String,
@@ -471,11 +590,14 @@ impl App {
     fn load(settings: Settings) -> Result<Self> {
         let original = Zeroizing::new(fs::read_to_string(settings.path())?);
         let config = Config::parse(&original)?;
+        let mut metadata = MetadataSnapshot::load(&settings.metadata_path())?;
+        metadata.data.reconcile(&config);
         let stats = stats(&settings)?;
         Ok(Self {
             settings,
             original,
             config,
+            metadata,
             state: TableState::default().with_selected(Some(0)),
             stats,
             status: "Ready. Changes restart WireGuard and briefly interrupt tunnels.".into(),
@@ -484,9 +606,12 @@ impl App {
     fn refresh(&mut self) -> Result<()> {
         let original = Zeroizing::new(fs::read_to_string(self.settings.path())?);
         let config = Config::parse(&original)?;
+        let mut metadata = MetadataSnapshot::load(&self.settings.metadata_path())?;
+        metadata.data.reconcile(&config);
         let stats = stats(&self.settings)?;
         self.original = original;
         self.config = config;
+        self.metadata = metadata;
         self.stats = stats;
         if self.state.selected().is_none()
             || self.state.selected().unwrap_or(0) >= self.config.peers.len()
@@ -496,10 +621,26 @@ impl App {
         }
         Ok(())
     }
+    fn save_metadata(&mut self, data: Metadata) -> Result<()> {
+        let _lock = lock()?;
+        let current = Zeroizing::new(fs::read_to_string(self.settings.path())?);
+        ensure!(
+            current.as_str() == self.original.as_str(),
+            "Config changed externally. Refresh and retry."
+        );
+        let path = self.settings.metadata_path();
+        self.metadata.ensure_current(&path)?;
+        if self.metadata.original.as_deref() != Some(data.render()?.as_str()) {
+            self.metadata.write(&path, &data)?;
+        }
+        self.metadata = MetadataSnapshot::load(&path)?;
+        Ok(())
+    }
     fn draw(&mut self, frame: &mut ratatui::Frame, prompt: Option<&str>) {
         let areas = Layout::vertical([
             Constraint::Length(3),
             Constraint::Min(4),
+            Constraint::Length(5),
             Constraint::Length(5),
             Constraint::Length(3),
         ])
@@ -550,6 +691,22 @@ impl App {
         .row_highlight_style(Style::default().bg(Color::DarkGray))
         .highlight_symbol("› ");
         frame.render_stateful_widget(table, areas[1], &mut self.state);
+        let description = self
+            .state
+            .selected()
+            .and_then(|i| self.config.peers.get(i))
+            .map(|peer| self.metadata.data.description(&peer.key()))
+            .unwrap_or("");
+        frame.render_widget(
+            Paragraph::new(if description.is_empty() {
+                "(No description · press c to add one)"
+            } else {
+                description
+            })
+            .wrap(Wrap { trim: false })
+            .block(Block::bordered().title("Description · c to edit")),
+            areas[2],
+        );
         let detail = self
             .state
             .selected()
@@ -574,23 +731,48 @@ impl App {
                 } else {
                     "Details"
                 })),
-            areas[2],
+            areas[3],
         );
         frame.render_widget(
             Paragraph::new(
-                "↑/↓ select   n new   r rename   e enable/disable   d delete   F5 refresh   q quit",
+                "↑/↓ select  n new  r rename  c describe  e toggle  d delete  F5 refresh  q quit",
             )
             .wrap(Wrap { trim: true })
             .block(Block::bordered()),
-            areas[3],
+            areas[4],
         );
+        if let Some(prompt) = prompt {
+            let screen = frame.area();
+            let popup = Rect::new(
+                screen.x + 1,
+                screen.y + 1,
+                screen.width.saturating_sub(2),
+                screen.height.saturating_sub(2),
+            );
+            frame.render_widget(Clear, popup);
+            frame.render_widget(
+                Paragraph::new(prompt)
+                    .wrap(Wrap { trim: false })
+                    .block(Block::bordered().title("Enter saves · Esc cancels · Ctrl+U clears")),
+                popup,
+            );
+        }
     }
     fn prompt(
         &mut self,
         terminal: &mut ratatui::DefaultTerminal,
         label: &str,
     ) -> Result<Option<String>> {
-        let mut input = String::new();
+        self.prompt_prefilled(terminal, label, "", 80)
+    }
+    fn prompt_prefilled(
+        &mut self,
+        terminal: &mut ratatui::DefaultTerminal,
+        label: &str,
+        initial: &str,
+        limit: usize,
+    ) -> Result<Option<String>> {
+        let mut input = initial.to_owned();
         loop {
             terminal.draw(|f| self.draw(f, Some(&format!("{label}\n> {input}"))))?;
             if let Event::Key(k) = event::read()? {
@@ -606,7 +788,10 @@ impl App {
                     KeyCode::Backspace => {
                         input.pop();
                     }
-                    KeyCode::Char(c) if c.is_ascii() && !c.is_control() && input.len() < 80 => {
+                    KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        input.clear()
+                    }
+                    KeyCode::Char(c) if !c.is_control() && input.chars().count() < limit => {
                         input.push(c)
                     }
                     _ => (),
@@ -654,6 +839,17 @@ impl App {
                         self.refresh()?;
                         self.status = "Refreshed.".into();
                     }
+                    KeyCode::Char('c') if selected < self.config.peers.len() => {
+                        let public_key = self.config.peers[selected].key();
+                        let initial = self.metadata.data.description(&public_key).to_owned();
+                        if let Some(description) = self.prompt_prefilled(terminal, "Client description (up to 240 characters; Ctrl+U clears; Enter saves):", &initial, 240)? {
+                            validate_description(&description)?;
+                            let mut data = self.metadata.data.clone();
+                            data.clients.entry(public_key).or_default().description = description;
+                            self.save_metadata(data)?;
+                            self.status = "Description saved.".into();
+                        }
+                    }
                     KeyCode::Char('r') if selected < self.config.peers.len() => {
                         if let Some(name) = self.prompt(terminal, "New client name:")? {
                             validate_name(&name)?;
@@ -668,7 +864,13 @@ impl App {
                             );
                             let mut config = Config::parse(&self.original)?;
                             config.peers[selected].set_name(&name);
-                            apply(&self.settings, &self.original, &config)?;
+                            apply(
+                                &self.settings,
+                                &self.original,
+                                &config,
+                                &self.metadata,
+                                &self.metadata.data,
+                            )?;
                             self.refresh()?;
                             self.status = "Client renamed; WireGuard restarted.".into();
                         }
@@ -695,7 +897,13 @@ impl App {
                             } else {
                                 config.peers[selected].toggle();
                             }
-                            apply(&self.settings, &self.original, &config)?;
+                            apply(
+                                &self.settings,
+                                &self.original,
+                                &config,
+                                &self.metadata,
+                                &self.metadata.data,
+                            )?;
                             self.refresh()?;
                             self.status = format!("{action} completed; WireGuard restarted.");
                         }
@@ -715,7 +923,22 @@ impl App {
                     terminal,
                     "New client name (next free address is assigned automatically):",
                 )? {
-                    match create(&self.settings, &self.original, &name) {
+                    let Some(description) = self.prompt_prefilled(
+                        terminal,
+                        "Client description (optional, up to 240 characters):",
+                        "",
+                        240,
+                    )?
+                    else {
+                        continue;
+                    };
+                    match create(
+                        &self.settings,
+                        &self.original,
+                        &self.metadata,
+                        &name,
+                        &description,
+                    ) {
                         Ok(credentials) => {
                             return Ok(Some(credentials));
                         }
@@ -729,7 +952,7 @@ impl App {
 fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("wg-clients [--config PATH] [--check]\n\nRun with sudo. Default settings: /etc/wireguard/wg-clients.toml\n--check validates configuration and live peers without changing anything.\n\nKeys: arrows/j/k select, n create, r rename, e enable/disable, d delete, F5 refresh, q quit.\nNew credentials are printed once after successful activation; client private keys are never saved.");
+        println!("wg-clients [--config PATH] [--check]\n\nRun with sudo. Default settings: /etc/wireguard/wg-clients.toml\n--check validates configuration, metadata, and live peers without changing anything.\nDescriptions: /etc/wireguard/INTERFACE.clients.toml (keyed by public key).\n\nKeys: arrows/j/k select, n create, r rename, c description, e enable/disable, d delete, F5 refresh, q quit.\nNew credentials are printed once after successful activation; client private keys are never saved.");
         return Ok(());
     }
     let mut path = PathBuf::from("/etc/wireguard/wg-clients.toml");
@@ -772,6 +995,7 @@ fn main() -> Result<()> {
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "Interactive terminal required (ssh -t)"
     );
+    app.save_metadata(app.metadata.data.clone())?;
     loop {
         let mut terminal = ratatui::init();
         let result = app.run(&mut terminal);
@@ -864,5 +1088,63 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+    #[test]
+    fn description_roundtrip_tracks_identity() {
+        let mut config = Config::parse(&config()).unwrap();
+        let key = config.peers[0].key();
+        let mut metadata = Metadata::default();
+        metadata.reconcile(&config);
+        assert_eq!(metadata.clients.len(), 1);
+        metadata.clients.get_mut(&key).unwrap().description =
+            "Work laptop · café \"desk\" \\ VPN".into();
+        let decoded: Metadata = toml::from_str(&metadata.render().unwrap()).unwrap();
+        config.peers[0].set_name("renamed");
+        config.peers[0].toggle();
+        metadata.reconcile(&config);
+        assert_eq!(metadata.description(&key), decoded.description(&key));
+        config.peers.clear();
+        metadata.reconcile(&config);
+        assert!(metadata.clients.is_empty());
+    }
+    #[test]
+    fn descriptions_validate_unicode_and_control_characters() {
+        assert!(validate_description("").is_ok());
+        assert!(validate_description(&"é".repeat(240)).is_ok());
+        assert!(validate_description(&"é".repeat(241)).is_err());
+        assert!(validate_description("line\nbreak").is_err());
+        assert!(validate_description("terminal\x1b[2J").is_err());
+    }
+    #[test]
+    fn metadata_conflicts_and_restore_preserve_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wg0.clients.toml");
+        let absent = MetadataSnapshot::load(&path).unwrap();
+        assert!(absent.original.is_none());
+        let config = Config::parse(&config()).unwrap();
+        let key = config.peers[0].key();
+        let mut metadata = Metadata::default();
+        metadata.reconcile(&config);
+        absent.write(&path, &metadata).unwrap();
+        assert!(absent.ensure_current(&path).is_err());
+        let snapshot = MetadataSnapshot::load(&path).unwrap();
+        snapshot.ensure_current(&path).unwrap();
+        metadata.clients.get_mut(&key).unwrap().description = "updated".into();
+        snapshot.write(&path, &metadata).unwrap();
+        assert!(snapshot.ensure_current(&path).is_err());
+        snapshot.restore(&path).unwrap();
+        snapshot.ensure_current(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::read_to_string(path.with_extension("toml.bak")).unwrap(),
+            snapshot.original.unwrap()
+        );
+        absent.restore(&path).unwrap();
+        assert!(!path.exists());
+        atomic_write(&path, "not TOML").unwrap();
+        assert!(MetadataSnapshot::load(&path).is_err());
     }
 }
