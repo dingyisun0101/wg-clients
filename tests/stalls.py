@@ -90,7 +90,8 @@ try:
         CONF.chmod(0o600)
         settings = Path(tmp) / 'manager.toml'
         settings.write_text(f'interface = "{INTERFACE}"\nendpoint = "127.0.0.1:51820"\n'
-                            'client_allowed_ips = "198.19.241.0/24"\n')
+                            'client_allowed_ips = "198.19.241.0/24"\n'
+                            'require_manual_ip = true\nstatic_ip = true\n')
         command('/usr/bin/systemctl', 'start', UNIT)
         # Simulate an endpoint learned after the service starts. A full restart
         # would discard it because it is absent from the persisted config.
@@ -103,13 +104,27 @@ try:
             os.execv(BINARY, [BINARY, '--config', str(settings)])
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 32, 120, 0, 0))
         wait_for(lambda: seen(b'WireGuard clients'), 'startup')
+        unchanged = (CONF.read_bytes(), METADATA.read_bytes(), command('/usr/bin/wg', 'show', INTERFACE, 'allowed-ips'))
+        for address, error in [('', b'A manually entered IPv4 address is required'),
+                               ('198.19.241.2', b'Client IP is already reserved'),
+                               ('198.19.242.42', b'Client IP must be inside')]:
+            start = len(output)
+            send('n')
+            send('rejected-probe\r')
+            send(address + '\r')
+            wait_for(lambda: seen(error, start), 'manual address rejection')
+            assert unchanged == (CONF.read_bytes(), METADATA.read_bytes(), command('/usr/bin/wg', 'show', INTERFACE, 'allowed-ips'))
+            assert b'PrivateKey = ' not in output, 'Rejected input exposed credentials'
         send('n')
         send('stall-probe\r')
+        send('198.19.241.42\r')
         creation_start = len(output)
         send('\rq')  # A queued quit must not execute after the transaction.
         wait_for(lambda: seen(b'Press Enter after copying', creation_start), 'credentials')
         assert seen(b'Working', creation_start), 'Creation did not render progress'
         assert len(re.findall(rb'PrivateKey = [A-Za-z0-9+/=]{44}', output)) == 1
+        assert b'Address = 198.19.241.42/32' in output
+        assert 'AllowedIPs = 198.19.241.42/32' in CONF.read_text()
         assert sentinel + '\t127.0.0.1:59999' in command('/usr/bin/wg', 'show', INTERFACE, 'endpoints')
         resume_start = len(output)
         send('\r')
@@ -128,7 +143,7 @@ try:
         send('q')
         wait_for(lambda: os.waitpid(pid, os.WNOHANG)[0] != 0, 'exit')
         pid = None
-        print('PASS: create/delete progress, queued input discarded, one-time credentials, learned endpoint and service preserved')
+        print('PASS: required manual IP, invalid/duplicate rejection without writes, exact fixed address, create/delete progress, one-time credentials, learned endpoint and service preserved')
 finally:
     if pid:
         try:

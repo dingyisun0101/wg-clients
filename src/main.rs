@@ -134,9 +134,23 @@ struct Settings {
     client_allowed_ips: String,
     #[serde(default)]
     dns: String,
+    /// Require an explicit IPv4 address instead of allowing automatic selection.
+    #[serde(default)]
+    require_manual_ip: bool,
+    /// Fixed addresses are the only supported WireGuard profile addressing mode.
+    #[serde(default = "static_ip_default")]
+    static_ip: bool,
+}
+/// Existing installations already use fixed /32 client addresses.
+fn static_ip_default() -> bool {
+    true
 }
 impl Settings {
     fn validate(&self) -> Result<()> {
+        ensure!(
+            self.static_ip,
+            "Dynamic IP assignment is not supported; set static_ip = true"
+        );
         ensure!(
             !self.interface.is_empty()
                 && self.interface.len() <= 15
@@ -170,6 +184,30 @@ impl Settings {
     }
     fn metadata_path(&self) -> PathBuf {
         self.path().with_extension("clients.toml")
+    }
+    /// Resolve a requested address before generating keys or changing any files.
+    fn client_ip(&self, config: &Config, input: &str) -> Result<Ipv4Addr> {
+        if input.trim().is_empty() {
+            ensure!(
+                !self.require_manual_ip,
+                "A manually entered IPv4 address is required"
+            );
+            return config.next_ip();
+        }
+        let ip = input
+            .trim()
+            .parse::<Ipv4Addr>()
+            .context("Enter an IPv4 address without a prefix, for example 10.77.0.10")?;
+        config.validate_client_ip(ip)?;
+        Ok(ip)
+    }
+    /// Describe selection separately from the fixed lifetime of an assignment.
+    fn ip_policy(&self) -> &'static str {
+        if self.require_manual_ip {
+            "manual IP required · static"
+        } else {
+            "manual or auto IP · static"
+        }
     }
 }
 
@@ -384,14 +422,10 @@ impl Config {
         networks(&field(&self.header, "Address").context("Missing interface Address")?)?
             .into_iter()
             .find_map(|n| if let IpNet::V4(v) = n { Some(v) } else { None })
-            .context("Automatic allocation requires an IPv4 interface subnet")
+            .context("Client addressing requires an IPv4 interface subnet")
     }
-    fn next_ip(&self) -> Result<Ipv4Addr> {
-        let subnet = self.subnet()?;
-        ensure!(
-            subnet.prefix_len() >= 12 && subnet.prefix_len() <= 30,
-            "Use an IPv4 subnet between /12 and /30"
-        );
+    /// Reserve server addresses and every enabled or disabled peer route.
+    fn reserved_networks(&self) -> Result<Vec<IpNet>> {
         let mut reserved = networks(&field(&self.header, "Address").context("Missing Address")?)?
             .into_iter()
             .map(|n| IpNet::from(n.addr()))
@@ -401,6 +435,36 @@ impl Config {
                 &p.field("AllowedIPs").context("Missing AllowedIPs")?,
             )?);
         }
+        Ok(reserved)
+    }
+    /// Reject unusable host addresses and overlaps with existing reservations.
+    fn validate_client_ip(&self, ip: Ipv4Addr) -> Result<()> {
+        let subnet = self.subnet()?;
+        ensure!(
+            subnet.prefix_len() <= 30,
+            "Client subnet must have usable host addresses"
+        );
+        ensure!(subnet.contains(&ip), "Client IP must be inside {subnet}");
+        ensure!(
+            ip != subnet.network() && ip != subnet.broadcast(),
+            "Network and broadcast addresses cannot be assigned"
+        );
+        ensure!(
+            !self
+                .reserved_networks()?
+                .iter()
+                .any(|n| n.contains(&IpAddr::V4(ip))),
+            "Client IP is already reserved by the server or an enabled/disabled peer"
+        );
+        Ok(())
+    }
+    fn next_ip(&self) -> Result<Ipv4Addr> {
+        let subnet = self.subnet()?;
+        ensure!(
+            subnet.prefix_len() >= 12 && subnet.prefix_len() <= 30,
+            "Use an IPv4 subnet between /12 and /30 for automatic allocation"
+        );
+        let reserved = self.reserved_networks()?;
         subnet
             .hosts()
             .find(|ip| !reserved.iter().any(|n| n.contains(&IpAddr::V4(*ip))))
@@ -555,6 +619,7 @@ fn create(
     metadata: &MetadataSnapshot,
     name: &str,
     description: &str,
+    requested_ip: &str,
 ) -> Result<Zeroizing<String>> {
     validate_name(name)?;
     validate_description(description)?;
@@ -563,7 +628,7 @@ fn create(
         !config.peers.iter().any(|p| p.name() == name),
         "That client name already exists"
     );
-    let ip = config.next_ip()?;
+    let ip = settings.client_ip(&config, requested_ip)?;
     let private = command("/usr/bin/wg", &["genkey"], None)?;
     let public = command("/usr/bin/wg", &["pubkey"], Some(&private))?;
     let server_private =
@@ -813,7 +878,10 @@ impl App {
                 colored(" · ", MUTED),
                 colored(self.settings.endpoint.clone(), BLUE),
             ]))
-            .block(panel("Client manager", CYAN)),
+            .block(panel(
+                &format!("Client manager · {}", self.settings.ip_policy()),
+                CYAN,
+            )),
             areas[0],
         );
         let rows = self.config.peers.iter().map(|peer| {
@@ -977,6 +1045,11 @@ impl App {
                 (
                     VIOLET,
                     "Description · Enter saves · Esc cancels · Ctrl+U clears",
+                )
+            } else if label.starts_with("Client IPv4") {
+                (
+                    BLUE,
+                    "Client IPv4 · Enter saves · Esc cancels · Ctrl+U clears",
                 )
             } else {
                 (
@@ -1157,30 +1230,49 @@ impl App {
                 return Ok(None);
             }
             if key.code == KeyCode::Char('n') {
-                if let Some(name) = self.prompt(
-                    terminal,
-                    "New client name (next free address is assigned automatically):",
-                )? {
-                    let Some(description) = self.prompt_prefilled(
-                        terminal,
-                        "Client description (optional, up to 240 characters):",
-                        "",
-                        240,
-                    )?
-                    else {
-                        continue;
-                    };
-                    let settings = self.settings.clone();
-                    let original = self.original.clone();
-                    let metadata = self.metadata.clone();
-                    match self.work(terminal, "Creating client", move || {
-                        create(&settings, &original, &metadata, &name, &description)
-                    }) {
-                        Ok(credentials) => {
-                            return Ok(Some(credentials));
-                        }
-                        Err(e) => self.status = Status::error(&e),
+                let result = (|| {
+                    if let Some(name) = self.prompt(terminal, "New client name:")? {
+                        validate_name(&name)?;
+                        let label = if self.settings.require_manual_ip {
+                            "Client IPv4 (required; fixed for this client; no /prefix):"
+                        } else {
+                            "Client IPv4 (blank selects next free; fixed for this client; no /prefix):"
+                        };
+                        let Some(requested_ip) = self.prompt(terminal, label)? else {
+                            return Ok(None);
+                        };
+                        self.settings.client_ip(&self.config, &requested_ip)?;
+                        let Some(description) = self.prompt_prefilled(
+                            terminal,
+                            "Client description (optional, up to 240 characters):",
+                            "",
+                            240,
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        let settings = self.settings.clone();
+                        let original = self.original.clone();
+                        let metadata = self.metadata.clone();
+                        return self
+                            .work(terminal, "Creating client", move || {
+                                create(
+                                    &settings,
+                                    &original,
+                                    &metadata,
+                                    &name,
+                                    &description,
+                                    &requested_ip,
+                                )
+                            })
+                            .map(Some);
                     }
+                    Ok(None)
+                })();
+                match result {
+                    Ok(Some(credentials)) => return Ok(Some(credentials)),
+                    Ok(None) => (),
+                    Err(e) => self.status = Status::error(&e),
                 }
             }
         }
@@ -1220,11 +1312,18 @@ fn main() -> Result<()> {
     let mut app = App::load(settings)?;
     if check {
         ensure_runtime(&app.settings, &app.config)?;
+        // Manual mode does not require an allocatable automatic pool.
+        let allocation = if app.settings.require_manual_ip {
+            String::new()
+        } else {
+            format!("; next free IPv4 {}", app.config.next_ip()?)
+        };
         println!(
-            "{}: {} profiles; configuration and live peers match; next free IPv4 {}",
+            "{}: {} profiles; configuration and live peers match; {}{}",
             app.settings.interface,
             app.config.peers.len(),
-            app.config.next_ip()?
+            app.settings.ip_policy(),
+            allocation
         );
         return Ok(());
     }
@@ -1260,6 +1359,76 @@ mod tests {
     use super::*;
     fn config() -> String {
         format!("[Interface]\nAddress = 10.77.0.1/16\nPrivateKey = {}\nMTU = 1300\n\n[Peer]\n PublicKey={}\n AllowedIPs=10.77.0.2\n PersistentKeepalive=25\n",STANDARD.encode([1;32]),STANDARD.encode([2;32]))
+    }
+    /// The shipped example also exercises defaults used by existing settings.
+    fn settings() -> Settings {
+        toml::from_str(include_str!("../wg-clients.toml.example")).unwrap()
+    }
+    #[test]
+    fn manual_assignment_is_required_only_by_policy() {
+        let config = Config::parse(&config()).unwrap();
+        let mut settings = settings();
+        settings.validate().unwrap();
+        assert_eq!(
+            settings.client_ip(&config, "").unwrap().to_string(),
+            "10.77.0.3"
+        );
+        settings.require_manual_ip = true;
+        assert!(settings.client_ip(&config, " ").is_err());
+        assert_eq!(
+            settings
+                .client_ip(&config, " 10.77.5.10 ")
+                .unwrap()
+                .to_string(),
+            "10.77.5.10"
+        );
+        for address in ["10.77.5.10/32", "invalid", "::1"] {
+            assert!(settings.client_ip(&config, address).is_err(), "{address}");
+        }
+    }
+    #[test]
+    fn manual_addresses_exclude_server_routes_and_unusable_hosts() {
+        let mut config = Config::parse(&config()).unwrap();
+        let settings = settings();
+        for address in [
+            "10.77.0.0",
+            "10.77.255.255",
+            "10.78.0.3",
+            "10.77.0.1",
+            "10.77.0.2",
+        ] {
+            assert!(settings.client_ip(&config, address).is_err(), "{address}");
+        }
+        config.peers[0].toggle();
+        assert!(settings.client_ip(&config, "10.77.0.2").is_err());
+        config.peers[0].set_plain(&format!(
+            "[Peer]\nPublicKey = {}\nAllowedIPs = 10.77.4.0/24, fd00::/64\n",
+            STANDARD.encode([2; 32])
+        ));
+        assert!(settings.client_ip(&config, "10.77.4.99").is_err());
+        config.peers.clear();
+        assert!(settings.client_ip(&config, "10.77.0.2").is_ok());
+    }
+    #[test]
+    fn assignments_remain_fixed_and_dynamic_mode_is_rejected() {
+        let mut config = Config::parse(&config()).unwrap();
+        let ip = config.peers[0].field("AllowedIPs");
+        config.peers[0].set_name("fixed-client");
+        config.peers[0].toggle();
+        config.peers[0].toggle();
+        assert_eq!(config.peers[0].field("AllowedIPs"), ip);
+        let minimal = "interface = 'wg0'\nendpoint = 'vpn.example.com:51820'\nclient_allowed_ips = '10.77.0.0/16'\n";
+        let mut settings: Settings = toml::from_str(minimal).unwrap();
+        assert!(!settings.require_manual_ip && settings.static_ip);
+        settings.static_ip = false;
+        assert!(settings
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("Dynamic IP"));
+        assert!(
+            toml::from_str::<Settings>(&format!("{minimal}require_manual_ip = 'yes'\n")).is_err()
+        );
     }
     #[test]
     fn existing_profile_roundtrip() {
@@ -1396,6 +1565,8 @@ mod tests {
             endpoint: "127.0.0.1:51820".into(),
             client_allowed_ips: "198.19.242.0/24".into(),
             dns: String::new(),
+            require_manual_ip: false,
+            static_ip: true,
         };
         ensure!(
             !settings.path().exists()

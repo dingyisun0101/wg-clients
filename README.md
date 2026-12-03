@@ -3,7 +3,7 @@
 A small Rust terminal application for managing clients on an existing Linux WireGuard server.
 
 - Browse existing peers, public keys, endpoints, handshakes, and traffic counters.
-- Create a named client with the next available IPv4 address.
+- Create a named client with a chosen IPv4 address, or automatically select a free one when allowed.
 - Rename, disable, enable, or delete clients.
 - Add a description to each client, stored alongside the server configuration.
 - Apply peer changes live without restarting WireGuard, with private backups and rollback on failure.
@@ -54,11 +54,12 @@ Optional arguments:
 | --- | --- |
 | `--interface wg1` | Select an interface other than the default `wg0`. |
 | `--dns 1.1.1.1,1.0.0.1` | Include DNS server addresses in newly created profiles. |
+| `--require-manual-ip` | Require manual client addresses in newly created settings. |
 | `--binary /path/to/wg-clients` | Install a compatible executable without building or needing Rust. |
 | `--destdir /absolute/staging/path` | Stage files without sudo or live server checks; intended for packaging and installer tests. |
 | `--help` | Show installer options. |
 
-When settings already exist, command-line endpoint, routes, and DNS do not replace them. Edit the settings file to change those values. For a custom interface, pass the same `--interface` on upgrades.
+When settings already exist, command-line endpoint, routes, DNS, and IP policy do not replace them. Edit the settings file to change those values. For a custom interface, pass the same `--interface` on upgrades.
 
 Verify and launch:
 
@@ -82,6 +83,8 @@ interface = "wg0"
 endpoint = "vpn.example.com:51820"
 client_allowed_ips = "10.77.0.0/16"
 dns = ""
+require_manual_ip = true
+static_ip = true
 ```
 
 | Setting | Meaning |
@@ -90,10 +93,16 @@ dns = ""
 | `endpoint` | Public hostname or IP and UDP port clients use to reach the server. Bracket IPv6 addresses, for example `[2001:db8::1]:51820`. |
 | `client_allowed_ips` | Comma-separated routes installed on new clients. Match your intended VPN routing. |
 | `dns` | Optional comma-separated DNS server IP addresses; empty applies no DNS override. |
+| `require_manual_ip` | `true` requires an IPv4 address for each new client. `false` (default) permits either a chosen address or blank for automatic selection. |
+| `static_ip` | `true` (default) explicitly requires fixed client addresses. `false` is rejected: this manager does not implement dynamic address leasing. |
 
-The client address is allocated from the server interface's IPv4 subnet, excluding the server's addresses and all existing peer routes, including disabled peers. New clients inherit the server MTU when it is specified. A full tunnel also needs working forwarding/NAT and appropriate IPv6 handling; changing client routes alone does not configure those server features.
+The example above enables manual + static addressing. Enter a bare IPv4 address such as `10.77.0.10`, without `/32`. The address must be a usable host in the server interface's first IPv4 subnet; network, broadcast, server, existing peer, and disabled peer addresses are rejected, including addresses covered by peer route ranges. Invalid input returns an error in the TUI before generating credentials or changing files.
 
-Existing profiles keep their current settings. Changes to endpoint, routes, DNS, or MTU affect profiles created afterward. Restart the TUI after editing manager settings. To use another settings file:
+Both manual and automatic selection write the chosen address as `Address = IP/32` in the printed client profile and `AllowedIPs = IP/32` on the server. Automatic selection happens once at creation; it is not DHCP. The manager never renumbers a client during refresh, rename, description edits, disable/enable, or live reload. Disabling reserves the address; deleting releases it for reuse. These policies govern manager operations; external tools and client administrators can still edit their own configurations.
+
+Automatic selection uses the first free IPv4 address in the server subnet, excluding the server's addresses and all existing peer routes, including disabled peers. New clients inherit the server MTU when it is specified. A full tunnel also needs working forwarding/NAT and appropriate IPv6 handling; changing client routes alone does not configure those server features.
+
+The installer writes both IP policy settings for new installations; existing files that omit them retain automatic selection with fixed addresses. The TUI title and `--check` show the active IP policy. Existing profiles keep their current settings. Changes to endpoint, routes, DNS, or MTU affect profiles created afterward. Restart the TUI after editing manager settings. To use another settings file:
 
 ```sh
 sudo wg-clients --config /path/to/settings.toml
@@ -105,7 +114,7 @@ sudo wg-clients --config /path/to/settings.toml --check
 | Key | Action |
 | --- | --- |
 | Up/Down or j/k | Select a client. |
-| n | Create a client; enter a unique name and an optional description. |
+| n | Create a client; enter a unique name, an IPv4 address (required or optional according to settings), and an optional description. |
 | r | Rename the selected client. |
 | c | Edit the selected client's description; Enter saves, Ctrl+U clears, Esc cancels. |
 | e | Enable or disable the selected client; type the displayed confirmation word. |
@@ -170,6 +179,9 @@ Description updates also keep a private backup at `/etc/wireguard/wg0.clients.to
 | Invalid client metadata TOML | Correct the metadata file or restore its `.bak` before restarting the TUI. |
 | `Live peers differ from the config` | Reconcile changes made by another tool before retrying. Preserve any live peers you want to keep. |
 | Another manager is applying a change | Wait for the other operation to finish, then retry. |
+| A manually entered IPv4 address is required | Enter an address, or deliberately change `require_manual_ip` to `false` and relaunch. |
+| Client IP is already reserved | Choose an unused address; disabled peers still reserve theirs. |
+| Dynamic IP assignment is not supported | Set `static_ip = true`; dynamic leasing is not implemented. |
 | `Client subnet is full` | Remove an unused client or expand the server subnet deliberately. |
 | Reload failed and was rolled back | The previous configuration was restored; review the error and current interface state before retrying. |
 | `CRITICAL` recovery failure | Check the config/backup and service state manually before further edits. |
@@ -204,7 +216,7 @@ cargo build --locked --release
 python3 tests/install.py ./target/release/wg-clients
 ```
 
-The focused freeze regression creates only the disposable `wgstallprobe` interface on `198.19.241.0/24`. It checks create/delete progress, discarded queued quit keys, one-time credentials, return to the UI, preservation of an existing peer's learned endpoint, unchanged service start time, and absence of repeated interface hooks. It does not modify production `wg0` or perform a VPN handshake:
+The focused freeze regression creates only the disposable `wgstallprobe` interface on `198.19.241.0/24`. It checks required manual IP entry, rejection of blank/reserved/out-of-subnet addresses without file or peer changes, exact fixed-address output, create/delete progress, discarded queued quit keys, one-time credentials, return to the UI, preservation of an existing peer's learned endpoint, unchanged service start time, and absence of repeated interface hooks. It does not modify production `wg0` or perform a VPN handshake:
 
 ```sh
 sudo python3 tests/stalls.py ./target/release/wg-clients

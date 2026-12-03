@@ -98,6 +98,7 @@ with tempfile.TemporaryDirectory(prefix='wg-clients-test-') as tmp:
         assert METADATA.stat().st_mode & 0o777 == 0o600
         send('n')
         send('integration-client\r')
+        send('\r')  # Optional IPv4: select the next free address.
         send('Temporary integration device\r')
         wait_for(lambda: seen(b'Press Enter after copying'), 'one-time credentials')
         keys = re.findall(rb'PrivateKey = ([A-Za-z0-9+/=]{44})', buffer)

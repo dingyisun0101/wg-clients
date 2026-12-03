@@ -12,6 +12,7 @@ Existing manager settings are preserved. The installer does not restart WireGuar
   --endpoint HOST:PORT  Public endpoint; required when creating settings
   --allowed-ips CIDRS  Client routes; required when creating settings
   --dns IPS            Optional comma-separated client DNS addresses
+  --require-manual-ip  Require an IPv4 address when creating each client
   --binary PATH        Install an existing executable instead of building with Cargo
   --install-deps       Install Debian/Ubuntu dependencies and Rust if missing
   --destdir DIR        Stage files under an absolute directory without sudo or
@@ -32,6 +33,7 @@ dns=
 binary=
 destdir=
 install_deps=false
+require_manual_ip=false
 while (($#)); do
     case "$1" in
         --interface|--endpoint|--allowed-ips|--dns|--binary|--destdir)
@@ -46,6 +48,7 @@ while (($#)); do
             esac
             shift 2;;
         --install-deps) install_deps=true; shift;;
+        --require-manual-ip) require_manual_ip=true; shift;;
         --help|-h) usage; exit 0;;
         *) fail "Unknown option: $1";;
     esac
@@ -155,8 +158,8 @@ trap cleanup EXIT
 run install -d -m 0755 "$bin_dir"
 if $new_settings; then
     local_settings=$(mktemp)
-    printf 'interface = "%s"\nendpoint = "%s"\nclient_allowed_ips = "%s"\ndns = "%s"\n' \
-        "$interface" "$endpoint" "$allowed_ips" "$dns" >"$local_settings"
+    printf 'interface = "%s"\nendpoint = "%s"\nclient_allowed_ips = "%s"\ndns = "%s"\nrequire_manual_ip = %s\nstatic_ip = true\n' \
+        "$interface" "$endpoint" "$allowed_ips" "$dns" "$require_manual_ip" >"$local_settings"
     run mkdir -p -- "$(dirname -- "$settings")"
     config_tmp=$(run mktemp "$(dirname -- "$settings")/.wg-clients-config.XXXXXX")
     run install -m 0600 -- "$local_settings" "$config_tmp"
