@@ -7,7 +7,7 @@ A small Rust terminal application for managing clients on an existing Linux Wire
 - Rename, disable, enable, or delete clients.
 - Add a description to each client, stored alongside the server configuration.
 - Apply peer changes live without restarting WireGuard, with private backups and rollback on failure.
-- Print a complete new client configuration once for copying, without saving its private key.
+- Print a complete new client configuration for copying and retain its private key for display in the manager.
 
 ## Requirements
 
@@ -122,7 +122,7 @@ sudo wg-clients --config /path/to/settings.toml --check
 | F5 | Reread server configuration and peer status. |
 | q or Esc | Quit; Esc also cancels a prompt. |
 
-Existing unnamed peers appear under their assigned address. Names can contain 1–48 ASCII letters, numbers, spaces, hyphens, underscores, or periods. Details show the public key, endpoint, latest handshake, and received/transmitted bytes. Status refreshes every five seconds. A missing or old handshake alone does not indicate a configuration error; the client may be offline. Handshake and traffic counters reset when WireGuard restarts.
+Existing unnamed peers appear under their assigned address. Names can contain 1–48 ASCII letters, numbers, spaces, hyphens, underscores, or periods. Details show the public key, the client private key directly underneath it, endpoint, latest handshake, and received/transmitted bytes. Status refreshes every five seconds. A missing or old handshake alone does not indicate a configuration error; the client may be offline. Handshake and traffic counters reset when WireGuard restarts.
 
 The TUI uses a dark, high-contrast palette with distinct colors for each purpose:
 
@@ -145,11 +145,11 @@ Live reload avoids interrupting an SSH connection carried by an unchanged WireGu
 
 Live reload updates WireGuard peer settings only. It does not reapply interface addresses, MTU, firewall hooks, DNS, or operating-system routes. Newly allocated client addresses are within the server's existing connected subnet. If a removed peer had extra routes outside that subnet, manage those OS routes separately. Full service restarts are reserved for deliberate interface-level maintenance.
 
-### Client descriptions
+### Client descriptions and retained keys
 
 The description panel shows the selected client's notes. Descriptions are optional, single-line Unicode text up to 240 characters. Press `c` to edit the current description, use Backspace to edit from the end or Ctrl+U to clear it, and press Enter to save. An empty value clears the description.
 
-For `/etc/wireguard/wg0.conf`, descriptions are stored in `/etc/wireguard/wg0.clients.toml` with mode 0600. Other interfaces use `INTERFACE.clients.toml` in the same directory. The first interactive launch creates empty description entries for existing clients; `--check` remains read-only. Entries are keyed by public key so descriptions survive renaming, enabling, and disabling. Deleting a client removes its current description entry. The metadata contains descriptions and public keys, with no client private keys, and is not included in the printed client profile.
+For `/etc/wireguard/wg0.conf`, descriptions are stored in `/etc/wireguard/wg0.clients.toml` with mode 0600. Other interfaces use `INTERFACE.clients.toml` in the same directory. The first interactive launch creates empty description entries for existing clients; `--check` remains read-only. Entries are keyed by public key so descriptions and retained private keys survive renaming, enabling, and disabling. New clients store their `private_key` in the same entry as their description. Deleting a client removes its current metadata entry. The metadata file and its backup use mode 0600; client private keys are kept out of the server peer configuration. Descriptions are not included in the printed client profile.
 
 You can edit the metadata privately in an editor and press F5 to reload it. Keep the public-key table names intact. Metadata changes made outside the TUI are detected before a save or peer change; refresh and retry instead of overwriting them. Like server-config edits, avoid simultaneous metadata edits. Descriptions for clients removed outside the manager are pruned on the next interactive startup or successful metadata/peer save.
 
@@ -157,7 +157,9 @@ You can edit the metadata privately in an editor and press F5 to reload it. Keep
 
 After creation succeeds, the program leaves the TUI and prints a complete WireGuard configuration once. Copy everything from `[Interface]` through the end into a private client file such as `laptop.conf`. Import that file using your client's WireGuard application, or activate it with wg-quick on a supported client. Press Enter in the server terminal to resume the manager.
 
-The manager does not save the new client private key and cannot redisplay it. Terminal scrollback or terminal recording can retain the printed text. If the profile is lost, delete that client and create a replacement. If the SSH session disconnects before you can copy the credentials, reconnect and use the same replacement procedure.
+The complete profile is printed once after creation. Its private key is retained in `INTERFACE.clients.toml` and displayed without masking beneath the selected client's public key. You can read the key again after returning to the TUI or restarting the manager. The application does not archive complete client profiles; keep the copied profile for convenient importing. Terminal scrollback or recording can also retain displayed credentials.
+
+Clients created before key retention was added, and peers imported only through the server configuration, show `Unavailable (not saved)`. Their private keys cannot be recovered from public keys. If you still have an original client profile, you can add its `private_key` string to that client's existing public-key entry in the metadata and press F5. Use the matching client key, not the server private key. If neither the client profile nor its key exists, create a replacement client.
 
 Disabling a client preserves its public-key configuration and address reservation as marked comments in the server file. Re-enabling restores access using the same client credentials. Deleting removes its current access and releases its address for reuse. Existing client private keys cannot be recovered from a server's public-key-only peer configuration.
 
@@ -167,7 +169,7 @@ Before applying a change, the manager checks for external file changes and diffe
 
 For `wg0`, the previous config is `/etc/wireguard/wg0.conf.wg-clients.bak`. Other interfaces use the same filename pattern. This single mode-0600 backup is replaced by the next change. It contains server key material and may contain historical peer access data; protect it like the server configuration. A hard shutdown between file replacement and service activation can still require manual recovery.
 
-Description updates also keep a private backup at `/etc/wireguard/wg0.clients.toml.bak`. Peer changes save the metadata before reloading WireGuard and restore the previous metadata if activation fails. Each file is replaced atomically; a hard shutdown between the two file replacements may require reconciling metadata with the server config manually. If restoring a server-config backup, restore its corresponding metadata backup when appropriate to recover descriptions for restored peers. Metadata backups may retain descriptions of deleted clients.
+Description updates also keep a private backup at `/etc/wireguard/wg0.clients.toml.bak`. Peer changes save the metadata before reloading WireGuard and restore the previous metadata if activation fails. Each file is replaced atomically; a hard shutdown between the two file replacements may require reconciling metadata with the server config manually. If restoring a server-config backup, restore its corresponding metadata backup when appropriate to recover descriptions for restored peers. Metadata backups may retain descriptions and private keys of deleted clients until replaced by a later save.
 
 | Problem | What to do |
 | --- | --- |
@@ -175,7 +177,7 @@ Description updates also keep a private backup at `/etc/wireguard/wg0.clients.to
 | `Interactive terminal required` | Use a normal terminal and `ssh -t` for remote sessions. |
 | `SaveConfig=true` | Disable that setting in the server config and reconcile the file with live state before using the manager. |
 | `Config changed externally` | Press F5, review the updated profiles, and retry. |
-| `Client descriptions changed externally` | Press F5 to reload metadata before saving again. |
+| `Client metadata changed externally` | Press F5 to reload metadata before saving again. |
 | Invalid client metadata TOML | Correct the metadata file or restore its `.bak` before restarting the TUI. |
 | `Live peers differ from the config` | Reconcile changes made by another tool before retrying. Preserve any live peers you want to keep. |
 | Another manager is applying a change | Wait for the other operation to finish, then retry. |
@@ -216,7 +218,7 @@ cargo build --locked --release
 python3 tests/install.py ./target/release/wg-clients
 ```
 
-The focused freeze regression creates only the disposable `wgstallprobe` interface on `198.19.241.0/24`. It checks required manual IP entry, rejection of blank/reserved/out-of-subnet addresses without file or peer changes, exact fixed-address output, create/delete progress, discarded queued quit keys, one-time credentials, return to the UI, preservation of an existing peer's learned endpoint, unchanged service start time, and absence of repeated interface hooks. It does not modify production `wg0` or perform a VPN handshake:
+The focused freeze regression creates only the disposable `wgstallprobe` interface on `198.19.241.0/24`. It checks required manual IP entry, rejection of blank/reserved/out-of-subnet addresses without file or peer changes, exact fixed-address output, private-key storage/display/removal and private backup permissions, create/delete progress, discarded queued quit keys, one-time credentials, return to the UI, preservation of an existing peer's learned endpoint, unchanged service start time, and absence of repeated interface hooks. It does not modify production `wg0` or perform a VPN handshake:
 
 ```sh
 sudo python3 tests/stalls.py ./target/release/wg-clients
@@ -268,4 +270,4 @@ This leaves WireGuard, all existing peers, manager settings, descriptions, and b
 
 ## Keep credentials private
 
-This repository contains source code and placeholder settings. Keep real server configurations, client profiles, private keys, descriptions, backups, and terminal logs outside the repository. Git ignores common credential file types, `*.clients.toml` metadata and backups, and the local `wg-clients.toml` settings file. These ignore rules are a safeguard; review staged changes before publishing. New private keys exist in process memory and printed output, and the program disables its core dumps.
+This repository contains source code and placeholder settings. Keep real server configurations, client profiles, private keys, descriptions, backups, and terminal logs outside the repository. Git ignores common credential file types, `*.clients.toml` metadata and backups, and the local `wg-clients.toml` settings file. These ignore rules are a safeguard; review staged changes before publishing. Client private keys are retained in the server's mode-0600 metadata and backups, and appear in the TUI and initial profile output. The program disables its core dumps and clears owned credential buffers when released. Real metadata stays on your server and is never part of the public repository.

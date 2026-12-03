@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const NAME: &str = "# wg-tui-name: ";
 const OFF: &str = "# wg-tui-disabled: ";
@@ -216,6 +216,14 @@ impl Settings {
 struct ClientMetadata {
     #[serde(default)]
     description: String,
+    /// Retained client credential; empty for peers whose private key is unknown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    private_key: String,
+}
+impl Drop for ClientMetadata {
+    fn drop(&mut self) {
+        self.private_key.zeroize();
+    }
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -238,18 +246,34 @@ impl Metadata {
             .map(|c| c.description.as_str())
             .unwrap_or("")
     }
-    fn render(&self) -> Result<String> {
+    /// Return a retained key, never substitute the server's private key.
+    fn private_key(&self, key: &str) -> Option<&str> {
+        self.clients
+            .get(key)
+            .map(|c| c.private_key.as_str())
+            .filter(|key| !key.is_empty())
+    }
+    fn render(&self) -> Result<Zeroizing<String>> {
         for (key, client) in &self.clients {
             ensure!(valid_key(key), "Invalid public key in client metadata");
             validate_description(&client.description)?;
+            ensure!(
+                client.private_key.is_empty() || valid_key(&client.private_key),
+                "Invalid private key in client metadata"
+            );
         }
-        Ok(toml::to_string_pretty(self)?)
+        Ok(Zeroizing::new(toml::to_string_pretty(self)?))
     }
 }
 #[derive(Clone)]
 struct MetadataSnapshot {
     original: Option<String>,
     data: Metadata,
+}
+impl Drop for MetadataSnapshot {
+    fn drop(&mut self) {
+        self.original.zeroize();
+    }
 }
 impl MetadataSnapshot {
     fn load(path: &Path) -> Result<Self> {
@@ -262,7 +286,8 @@ impl MetadataSnapshot {
             .as_deref()
             .map(toml::from_str)
             .transpose()
-            .context("Invalid client metadata TOML")?
+            // Parser diagnostics can contain the source line, including a key.
+            .map_err(|_| anyhow::anyhow!("Invalid client metadata TOML"))?
             .unwrap_or_default();
         data.render()?;
         Ok(Self { original, data })
@@ -270,7 +295,7 @@ impl MetadataSnapshot {
     fn ensure_current(&self, path: &Path) -> Result<()> {
         ensure!(
             Self::load(path)?.original == self.original,
-            "Client descriptions changed externally. Refresh and retry."
+            "Client metadata changed externally. Refresh and retry."
         );
         Ok(())
     }
@@ -368,7 +393,9 @@ fn networks(text: &str) -> Result<Vec<IpNet>> {
     Ok(list)
 }
 fn valid_key(key: &str) -> bool {
-    STANDARD.decode(key).is_ok_and(|v| v.len() == 32)
+    STANDARD
+        .decode(key)
+        .is_ok_and(|v| Zeroizing::new(v).len() == 32)
 }
 impl Config {
     fn parse(text: &str) -> Result<Self> {
@@ -663,6 +690,7 @@ fn create(
         public.to_string(),
         ClientMetadata {
             description: description.to_owned(),
+            private_key: private.to_string(),
         },
     );
     apply(settings, original, &config, metadata, &descriptions)?;
@@ -859,7 +887,7 @@ impl App {
             Constraint::Length(3),
             Constraint::Min(5),
             Constraint::Length(4),
-            Constraint::Length(4),
+            Constraint::Length(5),
             Constraint::Length(4),
             Constraint::Length(1),
         ])
@@ -958,6 +986,13 @@ impl App {
         let details = if let Some(peer) = selected {
             vec![
                 Line::from(vec![bold("Public key  ", BLUE), colored(peer.key(), MUTED)]),
+                Line::from(vec![
+                    bold("Private key ", VIOLET),
+                    match self.metadata.data.private_key(&peer.key()) {
+                        Some(key) => colored(key, TEXT),
+                        None => colored("Unavailable (not saved)", MUTED),
+                    },
+                ]),
                 Line::from(vec![
                     bold("Endpoint    ", BLUE),
                     colored(
@@ -1281,7 +1316,7 @@ impl App {
 fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("wg-clients [--config PATH] [--check]\n\nRun with sudo. Default settings: /etc/wireguard/wg-clients.toml\n--check validates configuration, metadata, and live peers without changing anything.\nDescriptions: /etc/wireguard/INTERFACE.clients.toml (keyed by public key).\n\nKeys: arrows/j/k select, n create, r rename, c description, e enable/disable, d delete, F5 refresh, q quit.\nNew credentials are printed once after successful activation; client private keys are never saved.");
+        println!("wg-clients [--config PATH] [--check]\n\nRun with sudo. Default settings: /etc/wireguard/wg-clients.toml\n--check validates configuration, metadata, and live peers without changing anything.\nDescriptions: /etc/wireguard/INTERFACE.clients.toml (keyed by public key).\n\nKeys: arrows/j/k select, n create, r rename, c description, e enable/disable, d delete, F5 refresh, q quit.\nNew profiles are printed after activation; client private keys are retained in root-only metadata and displayed below the public key.");
         return Ok(());
     }
     let mut path = PathBuf::from("/etc/wireguard/wg-clients.toml");
@@ -1339,7 +1374,7 @@ fn main() -> Result<()> {
         match result? {
             None => return Ok(()),
             Some(credentials) => {
-                println!("\nClient created and WireGuard reloaded. Copy this into a client .conf file.\nThis is the only display; the client private key is not saved by this program.\n\n{}",credentials.as_str());
+                println!("\nClient created and WireGuard reloaded. Copy this into a client .conf file.\nThe client private key is saved in root-only metadata and remains visible in the manager.\n\n{}",credentials.as_str());
                 drop(credentials);
                 print!("Press Enter after copying to return to the manager: ");
                 io::stdout().flush()?;
@@ -1504,14 +1539,77 @@ mod tests {
         assert_eq!(metadata.clients.len(), 1);
         metadata.clients.get_mut(&key).unwrap().description =
             "Work laptop · café \"desk\" \\ VPN".into();
+        let private = STANDARD.encode([7; 32]);
+        metadata.clients.get_mut(&key).unwrap().private_key = private.clone();
         let decoded: Metadata = toml::from_str(&metadata.render().unwrap()).unwrap();
+        assert_eq!(decoded.private_key(&key), Some(private.as_str()));
         config.peers[0].set_name("renamed");
         config.peers[0].toggle();
         metadata.reconcile(&config);
         assert_eq!(metadata.description(&key), decoded.description(&key));
+        assert_eq!(metadata.private_key(&key), Some(private.as_str()));
         config.peers.clear();
         metadata.reconcile(&config);
         assert!(metadata.clients.is_empty());
+    }
+    #[test]
+    fn private_key_row_follows_public_key() {
+        let original = Zeroizing::new(config());
+        let config = Config::parse(&original).unwrap();
+        let key = config.peers[0].key();
+        let mut metadata = Metadata::default();
+        metadata.reconcile(&config);
+        let mut app = App {
+            settings: settings(),
+            original,
+            config,
+            metadata: MetadataSnapshot {
+                original: None,
+                data: metadata,
+            },
+            state: TableState::default().with_selected(Some(0)),
+            stats: HashMap::new(),
+            status: Status::success("Ready"),
+            busy: None,
+        };
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame, None)).unwrap();
+        let rows = |terminal: &ratatui::Terminal<ratatui::backend::TestBackend>| {
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .chunks(80)
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        let rendered = rows(&terminal);
+        let public = rendered
+            .iter()
+            .position(|row| row.contains("Public key"))
+            .unwrap();
+        assert!(rendered[public + 1].contains("Private key Unavailable (not saved)"));
+        let private = STANDARD.encode([7; 32]);
+        app.metadata.data.clients.get_mut(&key).unwrap().private_key = private.clone();
+        terminal.draw(|frame| app.draw(frame, None)).unwrap();
+        assert!(rows(&terminal)[public + 1].contains(&format!("Private key {private}")));
+    }
+    #[test]
+    fn metadata_rejects_bad_keys_without_echoing_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client-metadata");
+        let key = STANDARD.encode([2; 32]);
+        atomic_write(
+            &path,
+            &format!("[clients.'{key}']\nprivate_key = 'bad-private-credential'\n"),
+        )
+        .unwrap();
+        let error = MetadataSnapshot::load(&path).err().unwrap();
+        assert_eq!(error.to_string(), "Invalid private key in client metadata");
+        atomic_write(&path, "private_key = 'unclosed-private-credential\n").unwrap();
+        let error = MetadataSnapshot::load(&path).err().unwrap();
+        assert_eq!(error.to_string(), "Invalid client metadata TOML");
     }
     #[test]
     fn descriptions_validate_unicode_and_control_characters() {
@@ -1546,7 +1644,7 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(path.with_extension("toml.bak")).unwrap(),
-            snapshot.original.unwrap()
+            snapshot.original.as_deref().unwrap()
         );
         absent.restore(&path).unwrap();
         assert!(!path.exists());

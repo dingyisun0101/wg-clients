@@ -110,7 +110,7 @@ with tempfile.TemporaryDirectory(prefix='wg-clients-test-') as tmp:
         assert 'AllowedIPs = 198.18.99.2/32' in CONF.read_text()
         assert client_private not in CONF.read_text()
         assert client_private not in CONF.with_suffix('.conf.wg-clients.bak').read_text()
-        assert client_private not in METADATA.read_text()
+        assert f'private_key = "{client_private}"' in METADATA.read_text()
         assert 'description = "Temporary integration device"' in METADATA.read_text()
         assert b'MTU = 1300' in buffer
         # Use the printed configuration to complete an actual WireGuard handshake.
@@ -132,7 +132,7 @@ with tempfile.TemporaryDirectory(prefix='wg-clients-test-') as tmp:
         METADATA.write_text(saved_metadata + '# external metadata edit\n')
         external_metadata = METADATA.read_text()
         send('c'); send('\x15must not overwrite\r')
-        wait_for(lambda: seen(b'descriptions changed externally'), 'metadata conflict detection')
+        wait_for(lambda: seen(b'metadata changed externally'), 'metadata conflict detection')
         assert METADATA.read_text() == external_metadata
         assert service_started == run('/usr/bin/systemctl', 'show', UNIT, '--property=ActiveEnterTimestampMonotonic', '--value')
         refresh_start = len(buffer)

@@ -123,19 +123,31 @@ try:
         wait_for(lambda: seen(b'Press Enter after copying', creation_start), 'credentials')
         assert seen(b'Working', creation_start), 'Creation did not render progress'
         assert len(re.findall(rb'PrivateKey = [A-Za-z0-9+/=]{44}', output)) == 1
+        client_private = re.findall(rb'PrivateKey = ([A-Za-z0-9+/=]{44})', output)[0]
+        assert f'private_key = "{client_private.decode()}"' in METADATA.read_text()
+        assert METADATA.stat().st_mode & 0o777 == 0o600
+        assert client_private.decode() not in CONF.read_text()
         assert b'Address = 198.19.241.42/32' in output
         assert 'AllowedIPs = 198.19.241.42/32' in CONF.read_text()
         assert sentinel + '\t127.0.0.1:59999' in command('/usr/bin/wg', 'show', INTERFACE, 'endpoints')
         resume_start = len(output)
         send('\r')
         wait_for(lambda: seen(b'WireGuard clients', resume_start), 'resume')
+        display_start = len(output)
         send('\x1b[B')  # Select the newly created client after the sentinel.
+        wait_for(lambda: seen(client_private, display_start), 'retained private key display')
+        refresh_start = len(output)
+        send('\x1b[15~')  # F5 reloads retained credentials from metadata.
+        wait_for(lambda: seen(b'Refreshed.', refresh_start), 'retained metadata refresh')
         send('d')
         delete_start = len(output)
         send('DELETE\rq')
         wait_for(lambda: seen(b'DELETE completed', delete_start), 'delete completion')
         assert seen(b'Working', delete_start), 'Deletion did not render progress'
         assert command('/usr/bin/wg', 'show', INTERFACE, 'peers') == sentinel
+        assert client_private.decode() not in METADATA.read_text()
+        assert client_private.decode() in METADATA.with_suffix('.toml.bak').read_text()
+        assert METADATA.with_suffix('.toml.bak').stat().st_mode & 0o777 == 0o600
         assert command('/usr/bin/wg', 'show', INTERFACE, 'endpoints') == endpoints
         assert command('/usr/bin/systemctl', 'show', UNIT, '--property=ActiveEnterTimestampMonotonic', '--value') == service_started
         assert hook_runs.read_text() == 'run', 'Peer changes reran interface hooks'
@@ -143,7 +155,7 @@ try:
         send('q')
         wait_for(lambda: os.waitpid(pid, os.WNOHANG)[0] != 0, 'exit')
         pid = None
-        print('PASS: required manual IP, invalid/duplicate rejection without writes, exact fixed address, create/delete progress, one-time credentials, learned endpoint and service preserved')
+        print('PASS: required manual IP, invalid/duplicate rejection without writes, exact fixed address, retained private key display/refresh/removal, private backups, create/delete progress, one-time profile output, learned endpoint and service preserved')
 finally:
     if pid:
         try:
