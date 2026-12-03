@@ -126,6 +126,45 @@ fn age_label(seconds: u64) -> String {
     }
 }
 
+/// Manager-wide selection and independent client defaults for each server config.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagerSettings {
+    /// Initial selection; the CLI can override it without changing the file.
+    default_interface: String,
+    /// Explicitly managed server configs, each with independent client policy.
+    interfaces: Vec<Settings>,
+}
+impl ManagerSettings {
+    /// Reject ambiguous selection and validate every interface before any I/O.
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.interfaces.is_empty(),
+            "Configure at least one WireGuard interface"
+        );
+        let mut names = HashSet::new();
+        for settings in &self.interfaces {
+            settings
+                .validate()
+                .with_context(|| format!("Invalid settings for {}", settings.interface))?;
+            ensure!(
+                names.insert(&settings.interface),
+                "Duplicate interface: {}",
+                settings.interface
+            );
+        }
+        self.select(&self.default_interface)?;
+        Ok(())
+    }
+    /// Resolve only explicitly registered names, never arbitrary config paths.
+    fn select(&self, name: &str) -> Result<&Settings> {
+        self.interfaces
+            .iter()
+            .find(|settings| settings.interface == name)
+            .with_context(|| format!("Interface {name} is not listed in manager settings"))
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
@@ -747,6 +786,8 @@ fn bytes(s: &str) -> String {
 }
 struct App {
     settings: Settings,
+    /// Stable list of configured interfaces; refreshing one never replaces it.
+    interfaces: Vec<Settings>,
     original: Zeroizing<String>,
     config: Config,
     metadata: MetadataSnapshot,
@@ -764,6 +805,7 @@ impl App {
         metadata.data.reconcile(&config);
         let stats = stats(&settings)?;
         Ok(Self {
+            interfaces: vec![settings.clone()],
             settings,
             original,
             config,
@@ -779,6 +821,53 @@ impl App {
     }
     fn refresh(&mut self) -> Result<()> {
         self.accept_refresh(Self::load(self.settings.clone())?);
+        Ok(())
+    }
+    /// Load and adopt another config only after it is fully readable and active.
+    /// A failed switch preserves the previous interface and selection.
+    fn switch_interface(
+        &mut self,
+        terminal: &mut ratatui::DefaultTerminal,
+        previous: bool,
+    ) -> Result<()> {
+        let index = self
+            .interfaces
+            .iter()
+            .position(|entry| entry.interface == self.settings.interface)
+            .context("Current interface missing from manager settings")?;
+        let count = self.interfaces.len();
+        if count == 1 {
+            self.status = Status::success(
+                "Only one interface is configured. Add entries in wg-clients.toml.",
+            );
+            return Ok(());
+        }
+        let next = if previous {
+            (index + count - 1) % count
+        } else {
+            (index + 1) % count
+        };
+        self.switch_to(terminal, self.interfaces[next].clone())
+    }
+    /// Adopt the requested interface after a complete successful load.
+    fn switch_to(
+        &mut self,
+        terminal: &mut ratatui::DefaultTerminal,
+        settings: Settings,
+    ) -> Result<()> {
+        let name = settings.interface.clone();
+        let updated = self.work(terminal, "Switching WireGuard config", move || {
+            Self::load(settings).with_context(|| {
+                format!("Cannot load {name}; check its config and start wg-quick@{name} if stopped")
+            })
+        })?;
+        self.settings = updated.settings.clone();
+        self.accept_refresh(updated);
+        self.state.select(Some(0));
+        self.status = Status::success(format!(
+            "Managing {}. Changes apply only to this interface.",
+            self.settings.interface
+        ));
         Ok(())
     }
     /// Adopt a fully loaded snapshot without resetting the current selection.
@@ -889,7 +978,7 @@ impl App {
             Constraint::Length(4),
             Constraint::Length(5),
             Constraint::Length(4),
-            Constraint::Length(1),
+            Constraint::Length(2),
         ])
         .split(frame.area());
         let enabled = self.config.peers.iter().filter(|peer| peer.enabled).count();
@@ -907,7 +996,16 @@ impl App {
                 colored(self.settings.endpoint.clone(), BLUE),
             ]))
             .block(panel(
-                &format!("Client manager · {}", self.settings.ip_policy()),
+                &format!(
+                    "Client manager · {} · {}/{}",
+                    self.settings.ip_policy(),
+                    self.interfaces
+                        .iter()
+                        .position(|entry| entry.interface == self.settings.interface)
+                        .unwrap_or(0)
+                        + 1,
+                    self.interfaces.len()
+                ),
                 CYAN,
             )),
             areas[0],
@@ -1044,6 +1142,10 @@ impl App {
             Paragraph::new(Line::from(vec![
                 bold(" ↑↓ ", CYAN),
                 colored("select  ", MUTED),
+                bold("Tab ", CYAN),
+                colored("config  ", TEXT),
+                bold("w ", CYAN),
+                colored("choose  ", TEXT),
                 bold("n ", GREEN),
                 colored("new  ", TEXT),
                 bold("r ", CYAN),
@@ -1058,7 +1160,8 @@ impl App {
                 colored("refresh  ", TEXT),
                 bold("q ", MUTED),
                 colored("quit", TEXT),
-            ])),
+            ]))
+            .wrap(Wrap { trim: false }),
             areas[5],
         );
         if let Some(prompt) = prompt {
@@ -1081,6 +1184,8 @@ impl App {
                     VIOLET,
                     "Description · Enter saves · Esc cancels · Ctrl+U clears",
                 )
+            } else if label.starts_with("WireGuard config") {
+                (CYAN, "Choose interface · Enter selects · Esc cancels")
             } else if label.starts_with("Client IPv4") {
                 (
                     BLUE,
@@ -1176,6 +1281,29 @@ impl App {
             let selected = self.state.selected().unwrap_or(0);
             let result: Result<()> = (|| {
                 match key.code {
+                    KeyCode::Tab => self.switch_interface(terminal, false)?,
+                    KeyCode::BackTab => self.switch_interface(terminal, true)?,
+                    KeyCode::Char('w') => {
+                        let names = self
+                            .interfaces
+                            .iter()
+                            .map(|entry| entry.interface.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if let Some(name) =
+                            self.prompt(terminal, &format!("WireGuard config ({names}):"))?
+                        {
+                            let settings = self
+                                .interfaces
+                                .iter()
+                                .find(|entry| entry.interface == name)
+                                .with_context(|| {
+                                    format!("Interface {name} is not listed in manager settings")
+                                })?
+                                .clone();
+                            self.switch_to(terminal, settings)?;
+                        }
+                    }
                     KeyCode::Char('q') | KeyCode::Esc => (),
                     KeyCode::Down | KeyCode::Char('j') => self.state.select(Some(
                         (selected + 1).min(self.config.peers.len().saturating_sub(1)),
@@ -1316,16 +1444,20 @@ impl App {
 fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("wg-clients [--config PATH] [--check]\n\nRun with sudo. Default settings: /etc/wireguard/wg-clients.toml\n--check validates configuration, metadata, and live peers without changing anything.\nDescriptions: /etc/wireguard/INTERFACE.clients.toml (keyed by public key).\n\nKeys: arrows/j/k select, n create, r rename, c description, e enable/disable, d delete, F5 refresh, q quit.\nNew profiles are printed after activation; client private keys are retained in root-only metadata and displayed below the public key.");
+        println!("wg-clients [--config PATH] [--interface NAME] [--check]\n\nRun with sudo. Default settings: /etc/wireguard/wg-clients.toml\n--check validates all configured interfaces without changing anything; --interface NAME limits it to one.\nUse Tab / Shift+Tab to switch configs in the TUI.\nDescriptions: /etc/wireguard/INTERFACE.clients.toml (keyed by public key).\n\nKeys: arrows/j/k select, n create, r rename, c description, e enable/disable, d delete, F5 refresh, q quit.\nNew profiles are printed after activation; client private keys are retained in root-only metadata and displayed below the public key.");
         return Ok(());
     }
     let mut path = PathBuf::from("/etc/wireguard/wg-clients.toml");
     let mut check = false;
+    let mut interface: Option<String> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--config" => path = iter.next().context("--config needs a path")?.into(),
             "--check" => check = true,
+            "--interface" => {
+                interface = Some(iter.next().context("--interface needs a name")?.to_string())
+            }
             _ => bail!("Unknown option: {arg}"),
         }
     }
@@ -1341,27 +1473,52 @@ fn main() -> Result<()> {
         };
         libc::setrlimit(libc::RLIMIT_CORE, &limit);
     }
-    let settings: Settings =
+    let manager: ManagerSettings =
         toml::from_str(&fs::read_to_string(path).context("Read manager settings")?)?;
-    settings.validate()?;
-    let mut app = App::load(settings)?;
+    manager.validate()?;
+    if let Some(name) = &interface {
+        manager.select(name)?;
+    }
     if check {
-        ensure_runtime(&app.settings, &app.config)?;
-        // Manual mode does not require an allocatable automatic pool.
-        let allocation = if app.settings.require_manual_ip {
-            String::new()
-        } else {
-            format!("; next free IPv4 {}", app.config.next_ip()?)
-        };
-        println!(
-            "{}: {} profiles; configuration and live peers match; {}{}",
-            app.settings.interface,
-            app.config.peers.len(),
-            app.settings.ip_policy(),
-            allocation
+        let mut failed = false;
+        for settings in manager.interfaces.iter().filter(|settings| {
+            interface
+                .as_ref()
+                .is_none_or(|name| name == &settings.interface)
+        }) {
+            let result = (|| -> Result<()> {
+                let app = App::load(settings.clone())?;
+                ensure_runtime(&app.settings, &app.config)?;
+                let allocation = if settings.require_manual_ip {
+                    String::new()
+                } else {
+                    format!("; next free IPv4 {}", app.config.next_ip()?)
+                };
+                println!(
+                    "{}: {} profiles; configuration and live peers match; {}{}",
+                    settings.interface,
+                    app.config.peers.len(),
+                    settings.ip_policy(),
+                    allocation
+                );
+                Ok(())
+            })();
+            if let Err(error) = result {
+                eprintln!("{}: {error:#}", settings.interface);
+                failed = true;
+            }
+        }
+        ensure!(
+            !failed,
+            "One or more WireGuard configurations failed validation"
         );
         return Ok(());
     }
+    let name = interface.as_deref().unwrap_or(&manager.default_interface);
+    let mut app = App::load(manager.select(name)?.clone()).with_context(|| {
+        format!("Cannot load {name}; start wg-quick@{name} or select another --interface")
+    })?;
+    app.interfaces = manager.interfaces;
     ensure!(
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "Interactive terminal required (ssh -t)"
@@ -1397,7 +1554,55 @@ mod tests {
     }
     /// The shipped example also exercises defaults used by existing settings.
     fn settings() -> Settings {
-        toml::from_str(include_str!("../wg-clients.toml.example")).unwrap()
+        toml::from_str::<ManagerSettings>(include_str!("../wg-clients.toml.example"))
+            .unwrap()
+            .interfaces
+            .remove(0)
+    }
+    #[test]
+    fn multiple_interface_settings_keep_independent_policies() {
+        let mut first = settings();
+        first.require_manual_ip = true;
+        let mut second = settings();
+        second.interface = "wg1".into();
+        second.endpoint = "other.example.com:51821".into();
+        second.client_allowed_ips = "10.88.0.0/16".into();
+        let manager = ManagerSettings {
+            default_interface: "wg1".into(),
+            interfaces: vec![first, second],
+        };
+        manager.validate().unwrap();
+        assert!(manager.select("wg0").unwrap().require_manual_ip);
+        assert!(!manager.select("wg1").unwrap().require_manual_ip);
+        assert_ne!(
+            manager.select("wg0").unwrap().metadata_path(),
+            manager.select("wg1").unwrap().metadata_path()
+        );
+        assert_eq!(
+            manager.select("wg1").unwrap().endpoint,
+            "other.example.com:51821"
+        );
+        assert!(manager.select("not-configured").is_err());
+    }
+    #[test]
+    fn multiple_interface_settings_reject_ambiguous_selection() {
+        let mut manager = ManagerSettings {
+            default_interface: "wg0".into(),
+            interfaces: vec![],
+        };
+        assert!(manager.validate().is_err());
+        manager.interfaces = vec![settings(), settings()];
+        assert!(manager
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("Duplicate interface"));
+        manager.interfaces.pop();
+        manager.default_interface = "unknown".into();
+        assert!(manager.validate().is_err());
+        manager.default_interface = "wg0".into();
+        manager.interfaces[0].interface = "../outside".into();
+        assert!(manager.validate().is_err());
     }
     #[test]
     fn manual_assignment_is_required_only_by_policy() {
@@ -1561,6 +1766,7 @@ mod tests {
         metadata.reconcile(&config);
         let mut app = App {
             settings: settings(),
+            interfaces: vec![settings()],
             original,
             config,
             metadata: MetadataSnapshot {

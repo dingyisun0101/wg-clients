@@ -84,7 +84,7 @@ with tempfile.TemporaryDirectory(prefix='wg-clients-test-') as tmp:
         CONF.write_text(f'[Interface]\nAddress = 198.18.99.1/24\nListenPort = {port}\nPrivateKey = {key}\nMTU = 1300\nPostUp = printf run >> {tmp}/hook-runs\n')
         CONF.chmod(0o600)
         settings = Path(tmp) / 'settings.toml'
-        settings.write_text(f'interface = "{SERVER}"\nendpoint = "127.0.0.1:{port}"\nclient_allowed_ips = "198.18.99.0/24"\n')
+        settings.write_text(f'default_interface = "{SERVER}"\n\n[[interfaces]]\ninterface = "{SERVER}"\nendpoint = "127.0.0.1:{port}"\nclient_allowed_ips = "198.18.99.0/24"\n')
         run('/usr/bin/systemctl', 'start', UNIT)
         run(BINARY, '--config', str(settings), '--check')
         assert not METADATA.exists(), '--check must not initialize metadata'

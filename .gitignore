@@ -12,6 +12,7 @@ __pycache__/
 *.tar.gz
 *.zip
 /wg-clients.toml
+/wg-clients.toml.*
 /.remote-build-path
 /clients/
 /profiles/

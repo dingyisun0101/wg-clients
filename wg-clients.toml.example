@@ -1,3 +1,6 @@
+default_interface = "wg0"
+
+[[interfaces]]
 interface = "wg0"
 endpoint = "vpn.example.com:51820"
 client_allowed_ips = "10.77.0.0/16"
@@ -6,3 +9,12 @@ dns = ""
 require_manual_ip = false
 # Profiles always use fixed addresses. Dynamic addressing is unsupported.
 static_ip = true
+
+# To manage another existing interface, add another entry:
+# [[interfaces]]
+# interface = "wg1"
+# endpoint = "vpn.example.com:51821"
+# client_allowed_ips = "10.88.0.0/16"
+# dns = ""
+# require_manual_ip = true
+# static_ip = true

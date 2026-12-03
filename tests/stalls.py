@@ -24,6 +24,10 @@ INTERFACE = 'wgstallprobe'
 CONF = Path('/etc/wireguard/' + INTERFACE + '.conf')
 METADATA = CONF.with_suffix('.clients.toml')
 UNIT = 'wg-quick@' + INTERFACE
+OTHER = 'wgotherprobe'
+OTHER_CONF = Path('/etc/wireguard/' + OTHER + '.conf')
+OTHER_META = OTHER_CONF.with_suffix('.clients.toml')
+MISSING = 'wgabsentprobe'
 fd = None
 pid = None
 output = bytearray()
@@ -76,8 +80,11 @@ def send(text):
 
 
 assert os.geteuid() == 0
-assert not any(path.exists() for path in [CONF, CONF.with_suffix(".conf.wg-clients.bak"), METADATA, METADATA.with_suffix(".toml.bak")])
-assert INTERFACE not in command('/usr/bin/wg', 'show', 'interfaces').split()
+fixture_files = [CONF, CONF.with_suffix(".conf.wg-clients.bak"), METADATA, METADATA.with_suffix(".toml.bak"),
+                 OTHER_CONF, OTHER_CONF.with_suffix('.conf.wg-clients.bak'), OTHER_META, OTHER_META.with_suffix('.toml.bak')]
+assert not any(path.exists() for path in fixture_files)
+assert not Path('/etc/wireguard/' + MISSING + '.conf').exists()
+assert not {INTERFACE, OTHER, MISSING}.intersection(command('/usr/bin/wg', 'show', 'interfaces').split())
 try:
     with tempfile.TemporaryDirectory(prefix='wg-stall-probe-') as tmp:
         private = command('/usr/bin/wg', 'genkey')
@@ -88,11 +95,20 @@ try:
                         f'PostUp = printf run >> {hook_runs}\n'
                         f'[Peer]\nPublicKey = {sentinel}\nAllowedIPs = 198.19.241.2/32\n')
         CONF.chmod(0o600)
+        OTHER_CONF.write_text(f'[Interface]\nAddress = 198.19.240.1/24\nPrivateKey = {private}\n'
+                              f'[Peer]\nPublicKey = {sentinel}\nAllowedIPs = 198.19.240.2/32\n')
+        OTHER_CONF.chmod(0o600)
         settings = Path(tmp) / 'manager.toml'
-        settings.write_text(f'interface = "{INTERFACE}"\nendpoint = "127.0.0.1:51820"\n'
+        settings.write_text(f'default_interface = "{INTERFACE}"\n\n[[interfaces]]\ninterface = "{INTERFACE}"\nendpoint = "127.0.0.1:51820"\n'
                             'client_allowed_ips = "198.19.241.0/24"\n'
-                            'require_manual_ip = true\nstatic_ip = true\n')
+                            'require_manual_ip = true\nstatic_ip = true\n'
+                            f'[[interfaces]]\ninterface = "{OTHER}"\nendpoint = "127.0.0.1:51821"\n'
+                            'client_allowed_ips = "198.19.240.0/24"\nrequire_manual_ip = false\nstatic_ip = true\n'
+                            f'[[interfaces]]\ninterface = "{MISSING}"\nendpoint = "127.0.0.1:51822"\n'
+                            'client_allowed_ips = "198.19.239.0/24"\n')
         command('/usr/bin/systemctl', 'start', UNIT)
+        command('/usr/bin/wg-quick', 'up', OTHER)
+        other_before = (OTHER_CONF.read_bytes(), command('/usr/bin/wg', 'show', OTHER, 'allowed-ips'))
         # Simulate an endpoint learned after the service starts. A full restart
         # would discard it because it is absent from the persisted config.
         command('/usr/bin/wg', 'set', INTERFACE, 'peer', sentinel, 'endpoint', '127.0.0.1:59999')
@@ -151,11 +167,33 @@ try:
         assert command('/usr/bin/wg', 'show', INTERFACE, 'endpoints') == endpoints
         assert command('/usr/bin/systemctl', 'show', UNIT, '--property=ActiveEnterTimestampMonotonic', '--value') == service_started
         assert hook_runs.read_text() == 'run', 'Peer changes reran interface hooks'
-        command(BINARY, '--config', str(settings), '--check')
+        assert other_before == (OTHER_CONF.read_bytes(), command('/usr/bin/wg', 'show', OTHER, 'allowed-ips'))
+        first_before = (CONF.read_bytes(), METADATA.read_bytes(), command('/usr/bin/wg', 'show', INTERFACE, 'allowed-ips'))
+        switch_start = len(output)
+        send('\t')
+        wait_for(lambda: seen(b'Managing wgotherprobe', switch_start), 'switch to second interface')
+        rename_start = len(output)
+        send('r'); send('other-config-client\r')
+        wait_for(lambda: '# wg-tui-name: other-config-client' in OTHER_CONF.read_text(), 'rename on second interface')
+        wait_for(lambda: seen(b'Client renamed; WireGuard reloaded.', rename_start), 'second interface rename completion')
+        failed_start = len(output)
+        send('w'); send(MISSING + '\r')
+        wait_for(lambda: seen(b'Cannot load wgabsentprobe', failed_start), 'failed switch')
+        send('c'); send('Only on second interface\r')
+        wait_for(lambda: OTHER_META.exists() and 'Only on second interface' in OTHER_META.read_text(), 'second interface metadata')
+        assert first_before == (CONF.read_bytes(), METADATA.read_bytes(), command('/usr/bin/wg', 'show', INTERFACE, 'allowed-ips'))
+        switch_start = len(output)
+        send('\x1b[Z')  # Shift+Tab returns from second to first.
+        wait_for(lambda: seen(b'Managing wgstallprobe', switch_start), 'switch back')
+        command(BINARY, '--config', str(settings), '--interface', INTERFACE, '--check')
+        result = subprocess.run([BINARY, '--config', str(settings), '--check'],text=True,capture_output=True)
+        assert result.returncode != 0 and MISSING in result.stderr
+        assert INTERFACE + ':' in result.stdout and OTHER + ':' in result.stdout
+        assert command('/usr/bin/systemctl', 'show', UNIT, '--property=ActiveEnterTimestampMonotonic', '--value') == service_started
         send('q')
         wait_for(lambda: os.waitpid(pid, os.WNOHANG)[0] != 0, 'exit')
         pid = None
-        print('PASS: required manual IP, invalid/duplicate rejection without writes, exact fixed address, retained private key display/refresh/removal, private backups, create/delete progress, one-time profile output, learned endpoint and service preserved')
+        print('PASS: multi-interface switching and isolation, failed switch recovery, selected/all config checks, manual fixed IP, retained keys, create/delete progress, learned endpoint and service preserved')
 finally:
     if pid:
         try:
@@ -167,5 +205,6 @@ finally:
         os.close(fd)
     command('/usr/bin/systemctl', 'stop', UNIT, check=False)
     command('/usr/bin/systemctl', 'reset-failed', UNIT, check=False)
-    for path in [CONF, CONF.with_suffix('.conf.wg-clients.bak'), METADATA, METADATA.with_suffix('.toml.bak')]:
+    command('/usr/bin/wg-quick', 'down', OTHER, check=False)
+    for path in fixture_files:
         path.unlink(missing_ok=True)

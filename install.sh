@@ -6,7 +6,8 @@ usage() {
 Usage: ./install.sh [options]
 
 Build and install wg-clients for an existing Linux wg-quick server.
-Existing manager settings are preserved. The installer does not restart WireGuard.
+Existing settings are preserved; the old single-interface format is upgraded once.
+The installer does not restart WireGuard.
 
   --interface NAME     Server interface (default: wg0)
   --endpoint HOST:PORT  Public endpoint; required when creating settings
@@ -148,7 +149,12 @@ fi
 local_settings=
 bin_tmp=
 config_tmp=
+migration_backup=
 cleanup() {
+    local status=$?
+    if ((status != 0)) && [[ -n $migration_backup ]]; then
+        run cp -- "$migration_backup" "$settings"
+    fi
     [[ -z $local_settings ]] || rm -f -- "$local_settings"
     [[ -z $bin_tmp ]] || run rm -f -- "$bin_tmp"
     [[ -z $config_tmp ]] || run rm -f -- "$config_tmp"
@@ -158,18 +164,59 @@ trap cleanup EXIT
 run install -d -m 0755 "$bin_dir"
 if $new_settings; then
     local_settings=$(mktemp)
-    printf 'interface = "%s"\nendpoint = "%s"\nclient_allowed_ips = "%s"\ndns = "%s"\nrequire_manual_ip = %s\nstatic_ip = true\n' \
-        "$interface" "$endpoint" "$allowed_ips" "$dns" "$require_manual_ip" >"$local_settings"
+    printf 'default_interface = "%s"\n\n[[interfaces]]\ninterface = "%s"\nendpoint = "%s"\nclient_allowed_ips = "%s"\ndns = "%s"\nrequire_manual_ip = %s\nstatic_ip = true\n' \
+        "$interface" "$interface" "$endpoint" "$allowed_ips" "$dns" "$require_manual_ip" >"$local_settings"
     run mkdir -p -- "$(dirname -- "$settings")"
     config_tmp=$(run mktemp "$(dirname -- "$settings")/.wg-clients-config.XXXXXX")
     run install -m 0600 -- "$local_settings" "$config_tmp"
     # A hard link creates the destination atomically and refuses to overwrite it.
     run ln -- "$config_tmp" "$settings" || fail 'Settings appeared during installation; they were preserved. Retry the installer.'
+else
+    # One-time format conversion belongs in installation, not runtime parsing.
+    migrated=$(run python3 - "$settings" <<'PY'
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+path = Path(sys.argv[1])
+original = path.read_bytes()
+text = original.decode()
+if re.search(r'^\s*\[\[\s*interfaces\s*\]\]', text, re.M):
+    sys.exit(0)
+match = re.search(r'''^\s*interface\s*=\s*["']([A-Za-z0-9_=+.-]{1,15})["']\s*(?:\#.*)?$''', text, re.M)
+if not match or re.search(r'^\s*\[', text, re.M):
+    sys.exit('Cannot upgrade manager settings: expected the original single-interface format')
+def write(destination, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        name = stream.name
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    try:
+        os.replace(name, destination)
+    finally:
+        if os.path.exists(name): os.unlink(name)
+backup = Path(str(path) + '.wg-clients.bak')
+write(backup, original)
+if path.read_bytes() != original:
+    sys.exit('Manager settings changed during upgrade; retry')
+write(path, ('default_interface = "' + match[1] + '"\n\n[[interfaces]]\n' + text).encode())
+print('converted')
+PY
+    )
+    if [[ $migrated == converted ]]; then
+        migration_backup="$settings.wg-clients.bak"
+        printf 'Upgraded manager settings; original saved at %s\n' "$migration_backup"
+    fi
 fi
 bin_tmp=$(run mktemp "$bin_dir/.wg-clients.XXXXXX")
 run install -m 0755 -- "$binary" "$bin_tmp"
 run mv -f -- "$bin_tmp" "$bin_dir/wg-clients"
 bin_tmp=
+# Once the new executable is active, retain its matching settings format.
+migration_backup=
 if [[ -z $destdir ]]; then
     # Also keep a preexisting server private key out of world-readable config files.
     run chmod 0600 "/etc/wireguard/$interface.conf"

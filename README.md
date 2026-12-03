@@ -2,6 +2,7 @@
 
 A small Rust terminal application for managing clients on an existing Linux WireGuard server.
 
+- Switch between multiple WireGuard server configs, each with its own clients and settings.
 - Browse existing peers, public keys, endpoints, handshakes, and traffic counters.
 - Create a named client with a chosen IPv4 address, or automatically select a free one when allowed.
 - Rename, disable, enable, or delete clients.
@@ -36,7 +37,7 @@ Choose your real public WireGuard endpoint and the networks clients should route
   --allowed-ips 10.77.0.0/16
 ```
 
-The installer builds a release binary, installs it at `/usr/local/bin/wg-clients`, and creates `/etc/wireguard/wg-clients.toml` with mode 0600. It uses sudo for system writes when run as a regular user. Existing manager settings are preserved on subsequent runs. The selected server configuration is restricted to mode 0600 to protect its private key. Installation does not restart WireGuard.
+The installer builds a release binary, installs it at `/usr/local/bin/wg-clients`, and creates `/etc/wireguard/wg-clients.toml` with mode 0600. It uses sudo for system writes when run as a regular user. Existing manager settings are preserved on subsequent runs. The installer converts the original single-interface format once and saves the original at `wg-clients.toml.wg-clients.bak` (mode 0600). The selected server configuration is restricted to mode 0600 to protect its private key. Installation does not restart WireGuard.
 
 On Debian or Ubuntu, install build/runtime dependencies and install Rust if missing automatically:
 
@@ -79,9 +80,20 @@ ssh -t user@vpn.example.com 'sudo wg-clients'
 Edit `/etc/wireguard/wg-clients.toml` with a root-capable editor. A placeholder example is included in `wg-clients.toml.example`:
 
 ```toml
+default_interface = "wg0"
+
+[[interfaces]]
 interface = "wg0"
 endpoint = "vpn.example.com:51820"
 client_allowed_ips = "10.77.0.0/16"
+dns = ""
+require_manual_ip = true
+static_ip = true
+
+[[interfaces]]
+interface = "wg1"
+endpoint = "vpn.example.com:51821"
+client_allowed_ips = "10.88.0.0/16"
 dns = ""
 require_manual_ip = true
 static_ip = true
@@ -89,14 +101,16 @@ static_ip = true
 
 | Setting | Meaning |
 | --- | --- |
-| `interface` | Existing server interface and wg-quick service to manage. |
+| `default_interface` | Top-level name of the interface selected at startup. It must match one entry. |
+| `[[interfaces]]` | One entry per managed server config. The remaining settings below belong inside each entry. |
+| `interface` | Unique existing server interface name, for example `wg0` for `/etc/wireguard/wg0.conf`. |
 | `endpoint` | Public hostname or IP and UDP port clients use to reach the server. Bracket IPv6 addresses, for example `[2001:db8::1]:51820`. |
 | `client_allowed_ips` | Comma-separated routes installed on new clients. Match your intended VPN routing. |
 | `dns` | Optional comma-separated DNS server IP addresses; empty applies no DNS override. |
 | `require_manual_ip` | `true` requires an IPv4 address for each new client. `false` (default) permits either a chosen address or blank for automatic selection. |
 | `static_ip` | `true` (default) explicitly requires fixed client addresses. `false` is rejected: this manager does not implement dynamic address leasing. |
 
-The example above enables manual + static addressing. Enter a bare IPv4 address such as `10.77.0.10`, without `/32`. The address must be a usable host in the server interface's first IPv4 subnet; network, broadcast, server, existing peer, and disabled peer addresses are rejected, including addresses covered by peer route ranges. Invalid input returns an error in the TUI before generating credentials or changing files.
+The example above registers two interfaces and enables manual + static addressing for each. Enter a bare IPv4 address such as `10.77.0.10`, without `/32`. The address must be a usable host in the server interface's first IPv4 subnet; network, broadcast, server, existing peer, and disabled peer addresses are rejected, including addresses covered by peer route ranges. Invalid input returns an error in the TUI before generating credentials or changing files.
 
 Both manual and automatic selection write the chosen address as `Address = IP/32` in the printed client profile and `AllowedIPs = IP/32` on the server. Automatic selection happens once at creation; it is not DHCP. The manager never renumbers a client during refresh, rename, description edits, disable/enable, or live reload. Disabling reserves the address; deleting releases it for reuse. These policies govern manager operations; external tools and client administrators can still edit their own configurations.
 
@@ -109,11 +123,30 @@ sudo wg-clients --config /path/to/settings.toml
 sudo wg-clients --config /path/to/settings.toml --check
 ```
 
+### Multiple WireGuard configs
+
+Add an `[[interfaces]]` entry for each existing server configuration you want to manage, then restart the TUI. Set its actual endpoint/UDP port, client routes, DNS, and IP policy independently. Entries are explicit; the manager does not invent settings for unlisted `.conf` files or create new server interfaces.
+
+Use Tab for the next configured interface, Shift+Tab for the previous one, or `w` to choose an interface by name from the displayed list. The header shows the current interface, its IP policy, and its position in the list. Switching loads that interface's clients, descriptions, retained private keys, and runtime statistics. It does not reload or restart WireGuard. A failed switch leaves the prior selection intact.
+
+The selected interface must already be running. Start it using your normal service management, such as `sudo systemctl start wg-quick@wg1`, before selecting it. The manager does not start or stop interfaces. Use `--interface` to launch directly into another configured interface if the default is stopped:
+
+```sh
+sudo wg-clients --interface wg1
+sudo wg-clients --interface wg1 --check
+```
+
+`--check` alone checks every listed interface, reports each result, and exits with failure if any is unreadable, stopped, or inconsistent. Adding `--interface NAME` limits the check to that entry. Checks remain read-only.
+
+Client changes apply only to the selected interface. For example, `wg0` uses `wg0.clients.toml` and `wg0.conf.wg-clients.bak`; `wg1` uses `wg1.clients.toml` and `wg1.conf.wg-clients.bak`. Names and IP reservations are scoped to each config. Identical client public keys in different configs still have separate descriptions and retained-key records. Use distinct, appropriate subnets and ports when setting up server interfaces; the manager does not configure OS routing between them.
+
 ## Manage clients
 
 | Key | Action |
 | --- | --- |
 | Up/Down or j/k | Select a client. |
+| Tab / Shift+Tab | Switch to the next / previous configured WireGuard interface. |
+| w | Choose a configured WireGuard interface by name. |
 | n | Create a client; enter a unique name, an IPv4 address (required or optional according to settings), and an optional description. |
 | r | Rename the selected client. |
 | c | Edit the selected client's description; Enter saves, Ctrl+U clears, Esc cancels. |
@@ -218,7 +251,7 @@ cargo build --locked --release
 python3 tests/install.py ./target/release/wg-clients
 ```
 
-The focused freeze regression creates only the disposable `wgstallprobe` interface on `198.19.241.0/24`. It checks required manual IP entry, rejection of blank/reserved/out-of-subnet addresses without file or peer changes, exact fixed-address output, private-key storage/display/removal and private backup permissions, create/delete progress, discarded queued quit keys, one-time credentials, return to the UI, preservation of an existing peer's learned endpoint, unchanged service start time, and absence of repeated interface hooks. It does not modify production `wg0` or perform a VPN handshake:
+The focused regression creates the disposable `wgstallprobe` and `wgotherprobe` interfaces on `198.19.241.0/24` and `198.19.240.0/24`, plus an intentionally absent `wgabsentprobe` entry for failed-switch checks. It checks required manual IP entry, rejection of blank/reserved/out-of-subnet addresses without file or peer changes, exact fixed-address output, private-key storage/display/removal and private backup permissions, create/delete progress, discarded queued quit keys, one-time credentials, return to the UI, preservation of an existing peer's learned endpoint, unchanged service start time, and absence of repeated interface hooks. It also checks forward/backward switching, failed selection recovery, mutations and metadata isolation, and selected/all-interface validation. It does not modify production `wg0` or perform a VPN handshake:
 
 ```sh
 sudo python3 tests/stalls.py ./target/release/wg-clients
@@ -253,14 +286,14 @@ IPv6 routes on existing peers are preserved, but automatic new-client allocation
 
 ## Upgrade or uninstall
 
-Pull updates and rerun the installer; existing settings are preserved:
+Pull updates and rerun the installer; existing settings are preserved and the old single-interface settings format is automatically converted:
 
 ```sh
 git pull --ff-only
 ./install.sh
 ```
 
-Pass `--interface NAME` when upgrading a custom interface. To uninstall the application:
+Pass `--interface NAME` when upgrading a custom interface. The installer creates the initial entry on fresh installation; add further `[[interfaces]]` entries in the settings file. Conversion keeps endpoint, routes, DNS, IP policy, and comments, and does not change server configurations or metadata. Multi-interface settings are preserved byte-for-byte on later upgrades. This release reads the new format only; rerun the installer to convert old settings before launching it. The original settings backup is for rollback with the matching older binary. To uninstall the application:
 
 ```sh
 sudo rm /usr/local/bin/wg-clients
