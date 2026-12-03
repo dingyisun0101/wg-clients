@@ -81,7 +81,7 @@ with tempfile.TemporaryDirectory(prefix='wg-clients-test-') as tmp:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
-        CONF.write_text(f'[Interface]\nAddress = 198.18.99.1/24\nListenPort = {port}\nPrivateKey = {key}\nMTU = 1300\nPostUp = if [ -e {tmp}/fail-once ]; then rm -f {tmp}/fail-once; exit 1; fi\n')
+        CONF.write_text(f'[Interface]\nAddress = 198.18.99.1/24\nListenPort = {port}\nPrivateKey = {key}\nMTU = 1300\nPostUp = printf run >> {tmp}/hook-runs\n')
         CONF.chmod(0o600)
         settings = Path(tmp) / 'settings.toml'
         settings.write_text(f'interface = "{SERVER}"\nendpoint = "127.0.0.1:{port}"\nclient_allowed_ips = "198.18.99.0/24"\n')
@@ -134,36 +134,28 @@ with tempfile.TemporaryDirectory(prefix='wg-clients-test-') as tmp:
         wait_for(lambda: seen(b'descriptions changed externally'), 'metadata conflict detection')
         assert METADATA.read_text() == external_metadata
         assert service_started == run('/usr/bin/systemctl', 'show', UNIT, '--property=ActiveEnterTimestampMonotonic', '--value')
+        refresh_start = len(buffer)
         send('\x1b[15~')  # F5
+        wait_for(lambda: seen(b'Refreshed.', refresh_start), 'refresh completed')
+        rename_start = len(buffer)
         send('r'); send('renamed-client\r')
         wait_for(lambda: '# wg-tui-name: renamed-client' in CONF.read_text(), 'rename')
         assert 'description = "Lab laptop · café"' in METADATA.read_text()
+        wait_for(lambda: seen(b'Client renamed;', rename_start), 'rename completed')
+        disable_start = len(buffer)
         send('e'); send('DISABLE\r')
         wait_for(lambda: client_public not in run('/usr/bin/wg', 'show', SERVER, 'peers'), 'disable')
         assert '# wg-tui-disabled: [Peer]' in CONF.read_text()
         assert 'description = "Lab laptop · café"' in METADATA.read_text()
+        wait_for(lambda: seen(b'DISABLE completed', disable_start), 'disable completed')
+        enable_start = len(buffer)
         send('e'); send('ENABLE\r')
         wait_for(lambda: client_public in run('/usr/bin/wg', 'show', SERVER, 'peers'), 'enable')
         wait_for(lambda: run('/usr/bin/systemctl', 'is-active', UNIT, check=False) == 'active', 'enable service completion')
-        # Make a transient PostUp failure; rollback must recover automatically.
+        wait_for(lambda: seen(b'ENABLE completed', enable_start), 'enable completed')
         stable = CONF.read_text()
-        stable_metadata = METADATA.read_text()
-        (Path(tmp) / 'fail-once').touch()
-        rollback_start = len(buffer)
-        send('r'); send('rollback-test\r')
-        wait_for(lambda: seen(b'rolled back', rollback_start), 'restart failure rollback')
-        assert CONF.read_text() == stable, 'Failed change was not reverted'
-        assert METADATA.read_text() == stable_metadata, 'Failed change must restore metadata'
-        assert run('/usr/bin/systemctl', 'is-active', UNIT) == 'active'
-        assert client_public in run('/usr/bin/wg', 'show', SERVER, 'peers')
-        # Creation failure must roll back the new description entry as well.
-        (Path(tmp) / 'fail-once').touch()
-        rollback_start = len(buffer)
-        send('n'); send('failed-client\r'); send('Description should roll back\r')
-        wait_for(lambda: seen(b'rolled back', rollback_start), 'create failure metadata rollback')
-        assert CONF.read_text() == stable
-        assert METADATA.read_text() == stable_metadata
-        assert run('/usr/bin/wg', 'show', SERVER, 'peers') == client_public
+        assert service_started == run('/usr/bin/systemctl', 'show', UNIT, '--property=ActiveEnterTimestampMonotonic', '--value')
+        assert (Path(tmp) / 'hook-runs').read_text() == 'run'
         # Detect a peer added externally without losing it or editing the file.
         extra_private = run('/usr/bin/wg', 'genkey')
         extra_public = run('/usr/bin/wg', 'pubkey', data=extra_private)
@@ -178,18 +170,22 @@ with tempfile.TemporaryDirectory(prefix='wg-clients-test-') as tmp:
         send('r'); send('must-not-apply\r')
         wait_for(lambda: seen(b'Config changed externally'), 'file conflict detection')
         assert CONF.read_text() == external
+        refresh_start = len(buffer)
         send('\x1b[15~')  # F5
+        wait_for(lambda: seen(b'Refreshed.', refresh_start), 'refresh completed')
+        delete_start = len(buffer)
         send('d'); send('DELETE\r')
         wait_for(lambda: client_public not in run('/usr/bin/wg', 'show', SERVER, 'peers'), 'delete')
         assert client_public not in CONF.read_text()
         assert client_public not in METADATA.read_text(), 'Deletion must remove current metadata'
         assert len(re.findall(rb'PrivateKey = ([A-Za-z0-9+/=]{44})', buffer)) == 1
+        wait_for(lambda: seen(b'DELETE completed', delete_start), 'delete completed')
         run(BINARY, '--config', str(settings), '--check')
         send('q')
         _, status = os.waitpid(pid, 0)
         pid = None
         assert os.waitstatus_to_exitcode(status) == 0
-        print('PASS: create, one-time credentials, handshake, description edit/cancel without restart, metadata conflict detection, rename, disable, enable, rollback, delete, clean exit')
+        print('PASS: create, one-time credentials, handshake, description edit/cancel without restart, metadata conflict detection, rename, disable, enable, live reload without service restart, delete, clean exit')
     finally:
         if pid:
             try:

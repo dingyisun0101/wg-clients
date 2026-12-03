@@ -1,5 +1,8 @@
+mod commands;
+
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use commands::command;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use fs2::FileExt;
 use ipnet::{IpNet, Ipv4Net};
@@ -17,10 +20,9 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 const NAME: &str = "# wg-tui-name: ";
 const OFF: &str = "# wg-tui-disabled: ";
@@ -166,9 +168,6 @@ impl Settings {
     fn path(&self) -> PathBuf {
         PathBuf::from(format!("/etc/wireguard/{}.conf", self.interface))
     }
-    fn unit(&self) -> String {
-        format!("wg-quick@{}.service", self.interface)
-    }
     fn metadata_path(&self) -> PathBuf {
         self.path().with_extension("clients.toml")
     }
@@ -209,6 +208,7 @@ impl Metadata {
         Ok(toml::to_string_pretty(self)?)
     }
 }
+#[derive(Clone)]
 struct MetadataSnapshot {
     original: Option<String>,
     data: Metadata,
@@ -408,37 +408,6 @@ impl Config {
     }
 }
 
-fn command(program: &str, args: &[&str], input: Option<&str>) -> Result<Zeroizing<String>> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("Cannot execute {program}"))?;
-    if let Some(data) = input {
-        child
-            .stdin
-            .take()
-            .context("No child stdin")?
-            .write_all(data.as_bytes())?;
-    }
-    let mut output = child.wait_with_output()?;
-    // Do not echo tool stderr: wg-quick may include key-bearing configuration lines.
-    output.stderr.zeroize();
-    if !output.status.success() {
-        output.stdout.zeroize();
-        bail!("{program} failed ({})", output.status);
-    }
-    let bytes = Zeroizing::new(output.stdout);
-    Ok(Zeroizing::new(
-        std::str::from_utf8(&bytes)?.trim_end().to_owned(),
-    ))
-}
 fn atomic_write(path: &Path, data: &str) -> Result<()> {
     let parent = path.parent().context("No parent directory")?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
@@ -491,19 +460,18 @@ fn ensure_runtime(settings: &Settings, config: &Config) -> Result<()> {
         .collect::<Result<HashMap<_, _>>>()?;
     ensure!(
         live == expected,
-        "Live peers differ from the config. Reconcile external changes before restarting."
+        "Live peers differ from the config. Reconcile external changes before applying peer updates."
     );
     Ok(())
 }
-fn restart(settings: &Settings) -> Result<()> {
-    // Explicit user changes and rollback must work even after rapid restarts
-    // exhaust systemd's start-rate limit.
+/// Apply only changed peer settings while preserving the interface and sessions.
+/// The stripped configuration contains key material and stays in memory/stdin.
+fn reload(settings: &Settings, stripped: &str) -> Result<()> {
     command(
-        "/usr/bin/systemctl",
-        &["reset-failed", &settings.unit()],
-        None,
+        "/usr/bin/wg",
+        &["syncconf", &settings.interface, "/dev/stdin"],
+        Some(stripped),
     )?;
-    command("/usr/bin/systemctl", &["restart", &settings.unit()], None)?;
     Ok(())
 }
 
@@ -529,7 +497,13 @@ fn apply(
     let dir = tempfile::tempdir_in("/etc/wireguard")?;
     let check_path = dir.path().join(format!("{}.conf", settings.interface));
     atomic_write(&check_path, &text)?;
-    command(
+    let stripped = command(
+        "/usr/bin/wg-quick",
+        &["strip", check_path.to_str().context("Invalid path")?],
+        None,
+    )?;
+    atomic_write(&check_path, original)?;
+    let previous = command(
         "/usr/bin/wg-quick",
         &["strip", check_path.to_str().context("Invalid path")?],
         None,
@@ -542,15 +516,15 @@ fn apply(
     descriptions.reconcile(new);
     metadata.write(&settings.metadata_path(), &descriptions)?;
     let activation = atomic_write(&settings.path(), &text)
-        .and_then(|_| restart(settings))
+        .and_then(|_| reload(settings, &stripped))
         .and_then(|_| ensure_runtime(settings, new));
     if let Err(error) = activation {
         let metadata_recovery = metadata.restore(&settings.metadata_path());
         atomic_write(&settings.path(), original)
             .context("CRITICAL: cannot restore config backup")?;
-        restart(settings)
+        reload(settings, &previous)
             .and_then(|_| ensure_runtime(settings, &old))
-            .context("CRITICAL: original config restored but service recovery failed")?;
+            .context("CRITICAL: original config restored but live peer recovery failed")?;
         metadata_recovery
             .context("CRITICAL: WireGuard recovered but client metadata recovery failed")?;
         bail!("Change failed and was rolled back: {error}");
@@ -686,6 +660,8 @@ struct App {
     state: TableState,
     stats: HashMap<String, Stats>,
     status: Status,
+    /// A transaction is owned by a worker while this thread redraws/polls input.
+    busy: Option<(&'static str, Instant)>,
 }
 impl App {
     fn load(settings: Settings) -> Result<Self> {
@@ -702,27 +678,96 @@ impl App {
             state: TableState::default().with_selected(Some(0)),
             stats,
             status: Status {
-                text: "Ready. Peer changes restart WireGuard; description edits do not.".into(),
+                text: "Ready. Peer changes reload live; active tunnels stay up.".into(),
                 tone: Tone::Info,
             },
+            busy: None,
         })
     }
     fn refresh(&mut self) -> Result<()> {
-        let original = Zeroizing::new(fs::read_to_string(self.settings.path())?);
-        let config = Config::parse(&original)?;
-        let mut metadata = MetadataSnapshot::load(&self.settings.metadata_path())?;
-        metadata.data.reconcile(&config);
-        let stats = stats(&self.settings)?;
-        self.original = original;
-        self.config = config;
-        self.metadata = metadata;
-        self.stats = stats;
+        self.accept_refresh(Self::load(self.settings.clone())?);
+        Ok(())
+    }
+    /// Adopt a fully loaded snapshot without resetting the current selection.
+    fn accept_refresh(&mut self, updated: Self) {
+        self.original = updated.original;
+        self.config = updated.config;
+        self.metadata = updated.metadata;
+        self.stats = updated.stats;
         if self.state.selected().is_none()
             || self.state.selected().unwrap_or(0) >= self.config.peers.len()
         {
             self.state
                 .select(Some(self.config.peers.len().saturating_sub(1)));
         }
+    }
+    /// Keep terminal rendering on this thread while a bounded operation runs.
+    ///
+    /// A client transaction cannot be cancelled halfway through persistence or
+    /// rollback. Input received while it runs is consumed rather than replayed
+    /// as new commands. Scoped ownership joins the worker before returning.
+    fn work<T: Send>(
+        &mut self,
+        terminal: &mut ratatui::DefaultTerminal,
+        label: &'static str,
+        operation: impl FnOnce() -> Result<T> + Send,
+    ) -> Result<T> {
+        self.busy = Some((label, Instant::now()));
+        let outcome = std::thread::scope(|scope| {
+            let worker = scope.spawn(operation);
+            let mut ui_error: Option<anyhow::Error> = None;
+            while !worker.is_finished() {
+                if ui_error.is_some() {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                let tick = (|| -> Result<()> {
+                    terminal.draw(|frame| self.draw(frame, None))?;
+                    if event::poll(Duration::from_millis(80))? {
+                        let _ = event::read()?;
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = tick {
+                    ui_error = Some(error);
+                }
+            }
+            let result = worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("Operation worker failed"))
+                .and_then(|result| result);
+            if let Some(error) = ui_error {
+                return result.and_then(|_| {
+                    Err(error).context("Operation finished, but the terminal failed")
+                });
+            }
+            // Bound cleanup even if a terminal continuously supplies input.
+            for _ in 0..1024 {
+                if !event::poll(Duration::ZERO)? {
+                    break;
+                }
+                let _ = event::read()?;
+            }
+            result
+        });
+        self.busy = None;
+        outcome
+    }
+    /// Apply one peer edit and reload the list without blocking terminal updates.
+    fn apply_change(
+        &mut self,
+        terminal: &mut ratatui::DefaultTerminal,
+        config: Config,
+        label: &'static str,
+    ) -> Result<()> {
+        let settings = self.settings.clone();
+        let original = self.original.clone();
+        let metadata = self.metadata.clone();
+        let updated = self.work(terminal, label, move || {
+            apply(&settings, &original, &config, &metadata, &metadata.data)?;
+            Self::load(settings).context("Client change completed, but refreshing the list failed")
+        })?;
+        self.accept_refresh(updated);
         Ok(())
     }
     fn save_metadata(&mut self, data: Metadata) -> Result<()> {
@@ -865,13 +910,30 @@ impl App {
                 .block(panel("Connection details", BLUE)),
             areas[3],
         );
-        let status_color = self.status.color();
+        let status_color = if self.busy.is_some() {
+            CYAN
+        } else {
+            self.status.color()
+        };
+        let status_text = if let Some((label, started)) = self.busy {
+            let spinner = ["|", "/", "—", "\\"][(started.elapsed().as_millis() / 100 % 4) as usize];
+            format!("{spinner} {label} · {:.1}s\nPlease wait; client changes finish atomically. Input is not queued.", started.elapsed().as_secs_f64())
+        } else {
+            self.status.text.clone()
+        };
         frame.render_widget(
-            Paragraph::new(bold(self.status.text.clone(), status_color))
+            Paragraph::new(bold(status_text, status_color))
                 .wrap(Wrap { trim: false })
                 .block(
-                    panel(self.status.label(), status_color)
-                        .border_style(Style::default().fg(status_color)),
+                    panel(
+                        if self.busy.is_some() {
+                            "Working"
+                        } else {
+                            self.status.label()
+                        },
+                        status_color,
+                    )
+                    .border_style(Style::default().fg(status_color)),
                 ),
             areas[4],
         );
@@ -1014,7 +1076,10 @@ impl App {
                         self.state.select(Some(selected.saturating_sub(1)))
                     }
                     KeyCode::F(5) => {
-                        self.refresh()?;
+                        let settings = self.settings.clone();
+                        let updated = self
+                            .work(terminal, "Refreshing clients", move || Self::load(settings))?;
+                        self.accept_refresh(updated);
                         self.status = Status::success("Refreshed.");
                     }
                     KeyCode::Char('c') if selected < self.config.peers.len() => {
@@ -1042,15 +1107,8 @@ impl App {
                             );
                             let mut config = Config::parse(&self.original)?;
                             config.peers[selected].set_name(&name);
-                            apply(
-                                &self.settings,
-                                &self.original,
-                                &config,
-                                &self.metadata,
-                                &self.metadata.data,
-                            )?;
-                            self.refresh()?;
-                            self.status = Status::success("Client renamed; WireGuard restarted.");
+                            self.apply_change(terminal, config, "Renaming client")?;
+                            self.status = Status::success("Client renamed; WireGuard reloaded.");
                         }
                     }
                     KeyCode::Char('e') | KeyCode::Char('d')
@@ -1065,7 +1123,7 @@ impl App {
                             "ENABLE"
                         };
                         let label = format!(
-                            "{action} {}? This restarts WireGuard. Type {action} to confirm:",
+                            "{action} {}? This applies immediately. Type {action} to confirm:",
                             self.config.peers[selected].name()
                         );
                         if self.prompt(terminal, &label)?.as_deref() == Some(action) {
@@ -1075,17 +1133,17 @@ impl App {
                             } else {
                                 config.peers[selected].toggle();
                             }
-                            apply(
-                                &self.settings,
-                                &self.original,
-                                &config,
-                                &self.metadata,
-                                &self.metadata.data,
+                            self.apply_change(
+                                terminal,
+                                config,
+                                if delete {
+                                    "Deleting client"
+                                } else {
+                                    "Updating client access"
+                                },
                             )?;
-                            self.refresh()?;
-                            self.status = Status::success(format!(
-                                "{action} completed; WireGuard restarted."
-                            ));
+                            self.status =
+                                Status::success(format!("{action} completed; WireGuard reloaded."));
                         }
                     }
                     _ => (),
@@ -1112,13 +1170,12 @@ impl App {
                     else {
                         continue;
                     };
-                    match create(
-                        &self.settings,
-                        &self.original,
-                        &self.metadata,
-                        &name,
-                        &description,
-                    ) {
+                    let settings = self.settings.clone();
+                    let original = self.original.clone();
+                    let metadata = self.metadata.clone();
+                    match self.work(terminal, "Creating client", move || {
+                        create(&settings, &original, &metadata, &name, &description)
+                    }) {
                         Ok(credentials) => {
                             return Ok(Some(credentials));
                         }
@@ -1183,7 +1240,7 @@ fn main() -> Result<()> {
         match result? {
             None => return Ok(()),
             Some(credentials) => {
-                println!("\nClient created and WireGuard restarted. Copy this into a client .conf file.\nThis is the only display; the client private key is not saved by this program.\n\n{}",credentials.as_str());
+                println!("\nClient created and WireGuard reloaded. Copy this into a client .conf file.\nThis is the only display; the client private key is not saved by this program.\n\n{}",credentials.as_str());
                 drop(credentials);
                 print!("Press Enter after copying to return to the manager: ");
                 io::stdout().flush()?;
@@ -1326,5 +1383,88 @@ mod tests {
         assert!(!path.exists());
         atomic_write(&path, "not TOML").unwrap();
         assert!(MetadataSnapshot::load(&path).is_err());
+    }
+
+    /// A deliberately invalid new peer must restore both files and live peers.
+    /// Requires root and a disposable interface; excluded from ordinary tests.
+    #[test]
+    #[ignore = "requires root and the unused wgrollbackprobe interface"]
+    fn live_reload_rollback() -> Result<()> {
+        ensure!(unsafe { libc::geteuid() } == 0, "Requires root");
+        let settings = Settings {
+            interface: "wgrollbackprobe".into(),
+            endpoint: "127.0.0.1:51820".into(),
+            client_allowed_ips: "198.19.242.0/24".into(),
+            dns: String::new(),
+        };
+        ensure!(
+            !settings.path().exists()
+                && !settings.metadata_path().exists()
+                && !settings
+                    .path()
+                    .with_extension("conf.wg-clients.bak")
+                    .exists()
+                && !settings.metadata_path().with_extension("toml.bak").exists(),
+            "Probe files already exist"
+        );
+        ensure!(
+            !command("/usr/bin/wg", &["show", "interfaces"], None)?
+                .split_whitespace()
+                .any(|name| name == settings.interface),
+            "Probe interface already exists"
+        );
+        struct Cleanup(Settings);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = command("/usr/bin/wg-quick", &["down", &self.0.interface], None);
+                for path in [
+                    self.0.path(),
+                    self.0.path().with_extension("conf.wg-clients.bak"),
+                    self.0.metadata_path(),
+                    self.0.metadata_path().with_extension("toml.bak"),
+                ] {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        let _cleanup = Cleanup(settings.clone());
+        let original = Zeroizing::new(
+            config()
+                .replace("10.77.0.1/16", "198.19.242.1/24")
+                .replace("10.77.0.2", "198.19.242.2/32"),
+        );
+        atomic_write(&settings.path(), &original)?;
+        let mut descriptions = Metadata::default();
+        descriptions.reconcile(&Config::parse(&original)?);
+        atomic_write(&settings.metadata_path(), &descriptions.render()?)?;
+        let metadata = MetadataSnapshot::load(&settings.metadata_path())?;
+        command("/usr/bin/wg-quick", &["up", &settings.interface], None)?;
+        let mut invalid = Config::parse(&original)?;
+        invalid.peers.push(Peer {
+            enabled: true,
+            raw: format!(
+                "[Peer]\nPublicKey = {}\nAllowedIPs = 198.19.242.3/32\nEndpoint = invalid\n",
+                STANDARD.encode([3; 32])
+            ),
+        });
+        descriptions
+            .clients
+            .values_mut()
+            .next()
+            .context("Missing fixture client")?
+            .description = "must roll back".into();
+        let error = apply(&settings, &original, &invalid, &metadata, &descriptions)
+            .expect_err("Invalid peer must fail");
+        ensure!(
+            error.to_string().contains("rolled back"),
+            "Expected successful rollback: {error:#}"
+        );
+        ensure!(
+            fs::read_to_string(settings.path())? == original.as_str(),
+            "Config was not restored"
+        );
+        metadata.ensure_current(&settings.metadata_path())?;
+        ensure_runtime(&settings, &Config::parse(&original)?)?;
+        Ok(())
     }
 }

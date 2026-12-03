@@ -6,7 +6,7 @@ A small Rust terminal application for managing clients on an existing Linux Wire
 - Create a named client with the next available IPv4 address.
 - Rename, disable, enable, or delete clients.
 - Add a description to each client, stored alongside the server configuration.
-- Apply changes automatically with a WireGuard restart, a private backup, and rollback on failure.
+- Apply peer changes live without restarting WireGuard, with private backups and rollback on failure.
 - Print a complete new client configuration once for copying, without saving its private key.
 
 ## Requirements
@@ -128,7 +128,13 @@ The TUI uses a dark, high-contrast palette with distinct colors for each purpose
 
 Text labels remain visible alongside color. The selected row keeps its state and handshake colors, and a separate status panel highlights operation results. Handshake age is shown in seconds, minutes, hours, or days; the three-minute color threshold is a visual cue, not a connectivity test. Enabled means the peer is configured, not that its device is online. A terminal with true-color support displays the full palette. Printed client credentials remain plain text for copying.
 
-Creating, renaming, enabling, disabling, or deleting a client restarts the selected WireGuard interface and briefly interrupts its tunnels. Editing a description only updates metadata and does not restart WireGuard. The TUI may disconnect if your SSH connection uses that interface; reconnect after it comes back. Prefer a separate management connection when creating a client so its one-time output can be copied reliably.
+Creating, renaming, enabling, disabling, or deleting a client applies peer settings immediately using `wg syncconf`. The interface stays up, so unchanged peers retain their sessions and learned endpoints. Editing a description only updates metadata. The application does not restart the service or rerun interface hooks for peer changes.
+
+Client changes run in a worker while the terminal redraws a `Working` panel with elapsed time. Keys typed during a transaction are discarded rather than replayed as new commands; wait for completion before starting another action. A transaction finishes or rolls back before control returns. Each helper command has a ten-second deadline, concurrent pipe draining, and process-group cleanup, so blocked helper I/O cannot wait indefinitely. This is a per-command deadline, not an overall transaction deadline.
+
+Live reload avoids interrupting an SSH connection carried by an unchanged WireGuard peer. Deleting or disabling the peer carrying your own connection still revokes its access immediately. After new credentials print, the manager intentionally waits for a fresh Enter press before returning to the TUI.
+
+Live reload updates WireGuard peer settings only. It does not reapply interface addresses, MTU, firewall hooks, DNS, or operating-system routes. Newly allocated client addresses are within the server's existing connected subnet. If a removed peer had extra routes outside that subnet, manage those OS routes separately. Full service restarts are reserved for deliberate interface-level maintenance.
 
 ### Client descriptions
 
@@ -148,11 +154,11 @@ Disabling a client preserves its public-key configuration and address reservatio
 
 ## Backups and recovery
 
-Before applying a change, the manager checks for external file changes and differences between configured/live peers. It serializes its own writes with `/run/lock/wg-clients.lock`, checks wg-quick syntax, saves the previous config, atomically replaces the file, restarts the service, and verifies live peer keys and routes. If restart or verification fails, it restores the previous file and attempts to restart that configuration. Rapid user-initiated restarts reset the selected service's systemd failure/rate-limit state so recovery can run.
+Before applying a change, the manager checks for external file changes and differences between configured/live peers. It serializes its own writes with `/run/lock/wg-clients.lock`, strips wg-quick-only options, saves the previous config, atomically replaces the file, applies it with `wg syncconf` through stdin, and verifies live peer keys and AllowedIPs. If reload or verification fails, it restores the previous file and reloads the previous peer configuration. Key-bearing helper input/output stays in memory; command diagnostics do not echo it. The wg-quick service remains running.
 
 For `wg0`, the previous config is `/etc/wireguard/wg0.conf.wg-clients.bak`. Other interfaces use the same filename pattern. This single mode-0600 backup is replaced by the next change. It contains server key material and may contain historical peer access data; protect it like the server configuration. A hard shutdown between file replacement and service activation can still require manual recovery.
 
-Description updates also keep a private backup at `/etc/wireguard/wg0.clients.toml.bak`. Peer changes save the metadata before restarting WireGuard and restore the previous metadata if activation fails. Each file is replaced atomically; a hard shutdown between the two file replacements may require reconciling metadata with the server config manually. If restoring a server-config backup, restore its corresponding metadata backup when appropriate to recover descriptions for restored peers. Metadata backups may retain descriptions of deleted clients.
+Description updates also keep a private backup at `/etc/wireguard/wg0.clients.toml.bak`. Peer changes save the metadata before reloading WireGuard and restore the previous metadata if activation fails. Each file is replaced atomically; a hard shutdown between the two file replacements may require reconciling metadata with the server config manually. If restoring a server-config backup, restore its corresponding metadata backup when appropriate to recover descriptions for restored peers. Metadata backups may retain descriptions of deleted clients.
 
 | Problem | What to do |
 | --- | --- |
@@ -165,7 +171,7 @@ Description updates also keep a private backup at `/etc/wireguard/wg0.clients.to
 | `Live peers differ from the config` | Reconcile changes made by another tool before retrying. Preserve any live peers you want to keep. |
 | Another manager is applying a change | Wait for the other operation to finish, then retry. |
 | `Client subnet is full` | Remove an unused client or expand the server subnet deliberately. |
-| Restart failed and was rolled back | The previous configuration was restored; review the service failure before retrying. |
+| Reload failed and was rolled back | The previous configuration was restored; review the error and current interface state before retrying. |
 | `CRITICAL` recovery failure | Check the config/backup and service state manually before further edits. |
 
 Useful diagnostics, replacing `wg0` if necessary:
@@ -198,6 +204,22 @@ cargo build --locked --release
 python3 tests/install.py ./target/release/wg-clients
 ```
 
+The focused freeze regression creates only the disposable `wgstallprobe` interface on `198.19.241.0/24`. It checks create/delete progress, discarded queued quit keys, one-time credentials, return to the UI, preservation of an existing peer's learned endpoint, unchanged service start time, and absence of repeated interface hooks. It does not modify production `wg0` or perform a VPN handshake:
+
+```sh
+sudo python3 tests/stalls.py ./target/release/wg-clients
+```
+
+The unit checks also cover large-output pipe draining, timeout cleanup of descendants holding pipes, blocked stdin, and suppression of key-bearing command diagnostics. A separate root-only rollback test uses the unused `wgrollbackprobe` interface on `198.19.242.0/24`; it deliberately supplies an invalid new peer and verifies restoration of config, metadata, and live peers:
+
+```sh
+cargo test --locked --no-run
+# Run the test executable path printed by Cargo, for example:
+sudo /path/to/wg_clients-TEST_HASH --ignored --exact tests::live_reload_rollback
+```
+
+These are focused functional/deadline regressions, not throughput or endurance measurements.
+
 Build a static binary for an x86-64 Linux server without Rust installed:
 
 ```sh
@@ -207,7 +229,7 @@ cargo build --locked --release --target x86_64-unknown-linux-musl
 
 Copy that binary and `install.sh` to the server, then use `./install.sh --binary ./wg-clients ...`. `--install-deps` can supply runtime dependencies without installing Rust when `--binary` is given.
 
-The root integration check creates disposable `wgctest` and `wgctestc` interfaces and removes them afterward. It exercises the TUI, one-time output, a real handshake, description editing without a restart, metadata persistence and rollback, successful mutations, and external-change rejection. Run it on a Linux system with wg-quick and systemd, where those interface names and `198.18.99.0/24` are unused:
+The root integration check creates disposable `wgctest` and `wgctestc` interfaces and removes them afterward. It exercises the TUI, one-time output, a real handshake, description editing without a restart, metadata persistence, successful live mutations, and external-change rejection. Run it on a Linux system with wg-quick and systemd, where those interface names and `198.18.99.0/24` are unused:
 
 ```sh
 sudo python3 tests/integration.py ./target/release/wg-clients

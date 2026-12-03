@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Focused live-reload/UI regression on a disposable WireGuard interface.
+
+Creates and deletes one client, verifies progress and one-time credentials,
+and checks that a sentinel peer's learned endpoint and the service lifetime
+survive both operations. No production interface or VPN handshake is used.
+"""
+import fcntl
+import os
+from pathlib import Path
+import pty
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+BINARY = str(Path(sys.argv[1]).resolve())
+INTERFACE = 'wgstallprobe'
+CONF = Path('/etc/wireguard/' + INTERFACE + '.conf')
+METADATA = CONF.with_suffix('.clients.toml')
+UNIT = 'wg-quick@' + INTERFACE
+fd = None
+pid = None
+output = bytearray()
+
+
+def command(*args, data=None, check=True):
+    """Run a fixture helper without printing credential-bearing output."""
+    result = subprocess.run(args, input=data, text=True, capture_output=True)
+    if check and result.returncode:
+        raise RuntimeError('Failed command: ' + args[0])
+    return result.stdout.strip()
+
+
+def drain():
+    """Collect currently available terminal output into the private test buffer."""
+    if fd is None:
+        return
+    while select.select([fd], [], [], .03)[0]:
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError:
+            break
+        if not chunk:
+            break
+        output.extend(chunk)
+
+
+def seen(text, start=0):
+    """Match text independently of ANSI movement and terminal space elision."""
+    clean = re.sub(rb'\x1b\[[0-?]*[ -/]*[@-~]', b'', bytes(output[start:]))
+    return re.sub(rb'\s+', b'', text) in re.sub(rb'\s+', b'', clean)
+
+
+def wait_for(predicate, label, seconds=10):
+    """Apply a functional deadline while continuing to drain terminal output."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        drain()
+        if predicate():
+            return
+        time.sleep(.03)
+    raise RuntimeError('Timeout: ' + label)
+
+
+def send(text):
+    """Send simulated input, allowing the event loop to process it."""
+    os.write(fd, text.encode())
+    time.sleep(.1)
+    drain()
+
+
+assert os.geteuid() == 0
+assert not any(path.exists() for path in [CONF, CONF.with_suffix(".conf.wg-clients.bak"), METADATA, METADATA.with_suffix(".toml.bak")])
+assert INTERFACE not in command('/usr/bin/wg', 'show', 'interfaces').split()
+try:
+    with tempfile.TemporaryDirectory(prefix='wg-stall-probe-') as tmp:
+        private = command('/usr/bin/wg', 'genkey')
+        sentinel_private = command('/usr/bin/wg', 'genkey')
+        sentinel = command('/usr/bin/wg', 'pubkey', data=sentinel_private)
+        hook_runs = Path(tmp) / 'hook-runs'
+        CONF.write_text(f'[Interface]\nAddress = 198.19.241.1/24\nPrivateKey = {private}\n'
+                        f'PostUp = printf run >> {hook_runs}\n'
+                        f'[Peer]\nPublicKey = {sentinel}\nAllowedIPs = 198.19.241.2/32\n')
+        CONF.chmod(0o600)
+        settings = Path(tmp) / 'manager.toml'
+        settings.write_text(f'interface = "{INTERFACE}"\nendpoint = "127.0.0.1:51820"\n'
+                            'client_allowed_ips = "198.19.241.0/24"\n')
+        command('/usr/bin/systemctl', 'start', UNIT)
+        # Simulate an endpoint learned after the service starts. A full restart
+        # would discard it because it is absent from the persisted config.
+        command('/usr/bin/wg', 'set', INTERFACE, 'peer', sentinel, 'endpoint', '127.0.0.1:59999')
+        endpoints = command('/usr/bin/wg', 'show', INTERFACE, 'endpoints')
+        service_started = command('/usr/bin/systemctl', 'show', UNIT, '--property=ActiveEnterTimestampMonotonic', '--value')
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.environ['TERM'] = 'xterm-256color'
+            os.execv(BINARY, [BINARY, '--config', str(settings)])
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 32, 120, 0, 0))
+        wait_for(lambda: seen(b'WireGuard clients'), 'startup')
+        send('n')
+        send('stall-probe\r')
+        creation_start = len(output)
+        send('\rq')  # A queued quit must not execute after the transaction.
+        wait_for(lambda: seen(b'Press Enter after copying', creation_start), 'credentials')
+        assert seen(b'Working', creation_start), 'Creation did not render progress'
+        assert len(re.findall(rb'PrivateKey = [A-Za-z0-9+/=]{44}', output)) == 1
+        assert sentinel + '\t127.0.0.1:59999' in command('/usr/bin/wg', 'show', INTERFACE, 'endpoints')
+        resume_start = len(output)
+        send('\r')
+        wait_for(lambda: seen(b'WireGuard clients', resume_start), 'resume')
+        send('\x1b[B')  # Select the newly created client after the sentinel.
+        send('d')
+        delete_start = len(output)
+        send('DELETE\rq')
+        wait_for(lambda: seen(b'DELETE completed', delete_start), 'delete completion')
+        assert seen(b'Working', delete_start), 'Deletion did not render progress'
+        assert command('/usr/bin/wg', 'show', INTERFACE, 'peers') == sentinel
+        assert command('/usr/bin/wg', 'show', INTERFACE, 'endpoints') == endpoints
+        assert command('/usr/bin/systemctl', 'show', UNIT, '--property=ActiveEnterTimestampMonotonic', '--value') == service_started
+        assert hook_runs.read_text() == 'run', 'Peer changes reran interface hooks'
+        command(BINARY, '--config', str(settings), '--check')
+        send('q')
+        wait_for(lambda: os.waitpid(pid, os.WNOHANG)[0] != 0, 'exit')
+        pid = None
+        print('PASS: create/delete progress, queued input discarded, one-time credentials, learned endpoint and service preserved')
+finally:
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            os.waitpid(pid, 0)
+        except (ProcessLookupError, ChildProcessError):
+            pass
+    if fd is not None:
+        os.close(fd)
+    command('/usr/bin/systemctl', 'stop', UNIT, check=False)
+    command('/usr/bin/systemctl', 'reset-failed', UNIT, check=False)
+    for path in [CONF, CONF.with_suffix('.conf.wg-clients.bak'), METADATA, METADATA.with_suffix('.toml.bak')]:
+        path.unlink(missing_ok=True)
