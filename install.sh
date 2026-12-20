@@ -74,7 +74,7 @@ run() { "${as_root[@]}" "$@"; }
 if $install_deps; then
     need apt-get
     run apt-get update
-    packages=(ca-certificates curl python3 wireguard-tools)
+    packages=(ca-certificates curl openssh-client python3 wireguard-tools)
     if [[ -z $binary ]]; then packages+=(build-essential pkg-config); fi
     run apt-get install -y "${packages[@]}"
     if [[ -z $binary ]] && ! command -v cargo >/dev/null 2>&1; then

@@ -9,6 +9,7 @@ A small Rust terminal application for managing clients on an existing Linux Wire
 - Add a description to each client, stored alongside the server configuration.
 - Apply peer changes live without restarting WireGuard, with private backups and rollback on failure.
 - Print a complete new client configuration for copying and retain its private key for display in the manager.
+- Export a ready-to-import WireGuard profile and send it directly to a Linux client over SSH.
 
 ## Requirements
 
@@ -116,7 +117,7 @@ Both manual and automatic selection write the chosen address as `Address = IP/32
 
 Automatic selection uses the first free IPv4 address in the server subnet, excluding the server's addresses and all existing peer routes, including disabled peers. New clients inherit the server MTU when it is specified. A full tunnel also needs working forwarding/NAT and appropriate IPv6 handling; changing client routes alone does not configure those server features.
 
-The installer writes both IP policy settings for new installations; existing files that omit them retain automatic selection with fixed addresses. The TUI title and `--check` show the active IP policy. Existing profiles keep their current settings. Changes to endpoint, routes, DNS, or MTU affect profiles created afterward. Restart the TUI after editing manager settings. To use another settings file:
+The installer writes both IP policy settings for new installations; existing files that omit them retain automatic selection with fixed addresses. The TUI title and `--check` show the active IP policy. Existing profiles keep their current settings. Changes to endpoint, routes, DNS, or MTU affect profiles created or exported afterward. Copies already on client machines are unchanged. Restart the TUI after editing manager settings. To use another settings file:
 
 ```sh
 sudo wg-clients --config /path/to/settings.toml
@@ -147,6 +148,7 @@ Client changes apply only to the selected interface. For example, `wg0` uses `wg
 | Up/Down or j/k | Select a client. |
 | Tab / Shift+Tab | Switch to the next / previous configured WireGuard interface. |
 | w | Choose a configured WireGuard interface by name. |
+| x | Export the selected client profile to a Linux SSH account. |
 | n | Create a client; enter a unique name, an IPv4 address (required or optional according to settings), and an optional description. |
 | r | Rename the selected client. |
 | c | Edit the selected client's description; Enter saves, Ctrl+U clears, Esc cancels. |
@@ -195,6 +197,22 @@ The complete profile is printed once after creation. Its private key is retained
 Clients created before key retention was added, and peers imported only through the server configuration, show `Unavailable (not saved)`. Their private keys cannot be recovered from public keys. If you still have an original client profile, you can add its `private_key` string to that client's existing public-key entry in the metadata and press F5. Use the matching client key, not the server private key. If neither the client profile nor its key exists, create a replacement client.
 
 Disabling a client preserves its public-key configuration and address reservation as marked comments in the server file. Re-enabling restores access using the same client credentials. Deleting removes its current access and releases its address for reuse. Existing client private keys cannot be recovered from a server's public-key-only peer configuration.
+
+### Send a profile to a client over SSH
+
+1. Set up SSH access **from the WireGuard server to the Linux client** over a network that already works, such as your LAN. The client needs a running SSH server, `wg-quick`, and the privileges to run it. The manager uses OpenSSH as its own account (normally root via `sudo`): configure that account with a verified client host key and noninteractive SSH authentication. Test from the server with `sudo ssh -o BatchMode=yes -o StrictHostKeyChecking=yes alice@laptop true`. For a custom SSH port or identity, configure a host alias in that account's SSH config. The installer includes OpenSSH when run with `--install-deps`.
+2. Select an enabled client and press `x`. Enter the SSH alias or `user@host`, then a tunnel name such as `home-vpn`. Use up to 15 letters, numbers, underscores or hyphens, starting with a letter or number. Enter sends the `.conf` to the SSH account's home directory with permission 0600. If that filename already exists, choose a different one or move the old file aside. The manager does not overwrite it.
+3. On the client, when logged in as the recipient, bring up the received file directly:
+
+   ```sh
+   sudo wg-quick up ~/home-vpn.conf
+   ```
+
+   If the profile specifies DNS servers, the client needs the `resolvconf` integration used by its `wg-quick` installation. Use `sudo wg-quick down ~/home-vpn.conf` to stop the tunnel.
+
+Export uses the selected server interface's live public key and the current endpoint, routes, DNS, and MTU defaults. It includes the selected peer's saved private key and any configured preshared key. It supports single-device peers with one IPv4 `/32` and/or one IPv6 `/128`; routed subnets and ambiguous address lists need a separately authored client config. An older peer with no saved key must have its matching key added to metadata before export. Sending a copy does not modify either host's WireGuard state or generate a new key.
+
+If delivery is not confirmed, check SSH reachability, host trust, key authentication, and whether the destination file already exists. The manager puts the profile on SSH stdin and does not print it during export. An interrupted transfer will not publish a partial profile; if the acknowledgement was lost after publication, the complete file may already exist on the client.
 
 ## Backups and recovery
 

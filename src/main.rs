@@ -1,4 +1,5 @@
 mod commands;
+mod delivery;
 
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -679,6 +680,133 @@ fn validate_name(name: &str) -> Result<()> {
     );
     Ok(())
 }
+
+/// Render a ready-to-import profile for both creation and export. Only the
+/// routing defaults, MTU, and server public key cross from the server config;
+/// server hooks and the server private key are never included.
+fn render_profile(
+    settings: &Settings,
+    config: &Config,
+    private: &str,
+    server_public: &str,
+    addresses: &str,
+    preshared_key: Option<&str>,
+) -> Result<Zeroizing<String>> {
+    ensure!(
+        valid_key(private) && valid_key(server_public),
+        "Invalid WireGuard profile key"
+    );
+    let mut profile = Zeroizing::new(format!(
+        "[Interface]\nPrivateKey = {private}\nAddress = {addresses}\n"
+    ));
+    let dns = settings
+        .dns
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !dns.is_empty() {
+        profile.push_str(&format!("DNS = {dns}\n"));
+    }
+    if let Some(mtu) = field(&config.header, "MTU") {
+        let mtu: u16 = mtu.parse().context("Invalid server MTU")?;
+        profile.push_str(&format!("MTU = {mtu}\n"));
+    }
+    profile.push_str(&format!("\n[Peer]\nPublicKey = {server_public}\n"));
+    if let Some(key) = preshared_key {
+        ensure!(valid_key(key), "Invalid peer preshared key");
+        use std::fmt::Write as _;
+        writeln!(profile, "PresharedKey = {key}")?;
+    }
+    let routes = networks(&settings.client_allowed_ips)?
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    profile.push_str(&format!(
+        "Endpoint = {}\nAllowedIPs = {routes}\nPersistentKeepalive = 25\n",
+        settings.endpoint
+    ));
+    Ok(profile)
+}
+
+/// Single-device peer routes are its tunnel addresses. Routed subnets or
+/// several addresses in one family need a separately authored client config.
+fn export_addresses(peer: &Peer) -> Result<String> {
+    let addresses = networks(
+        &peer
+            .field("AllowedIPs")
+            .context("Peer missing AllowedIPs")?,
+    )?;
+    let (mut ipv4, mut ipv6) = (false, false);
+    for address in &addresses {
+        let (host, found) = match address {
+            IpNet::V4(address) => (address.prefix_len() == 32, &mut ipv4),
+            IpNet::V6(address) => (address.prefix_len() == 128, &mut ipv6),
+        };
+        ensure!(host && !*found, "Export needs one host address per family (/32 for IPv4, /128 for IPv6), without routed subnets");
+        *found = true;
+    }
+    Ok(addresses
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", "))
+}
+
+/// Build a profile from the current selected interface and matching metadata.
+/// Refuse stale UI snapshots and keys that would not authenticate as this peer.
+fn export_profile(
+    settings: &Settings,
+    original: &str,
+    metadata: &MetadataSnapshot,
+    key: &str,
+) -> Result<Zeroizing<String>> {
+    let _lock = lock()?;
+    let current = Zeroizing::new(fs::read_to_string(settings.path())?);
+    ensure!(
+        current.as_str() == original,
+        "Config changed externally. Refresh and retry."
+    );
+    metadata.ensure_current(&settings.metadata_path())?;
+    let config = Config::parse(&current)?;
+    let peer = config
+        .peers
+        .iter()
+        .find(|peer| peer.key() == key)
+        .context("Client no longer exists")?;
+    ensure!(
+        peer.enabled,
+        "Enable this client before exporting a usable profile"
+    );
+    let addresses = export_addresses(peer)?;
+    let private = metadata
+        .data
+        .private_key(key)
+        .context("No private key saved for this client")?;
+    let derived = command("/usr/bin/wg", &["pubkey"], Some(private))?;
+    ensure!(
+        derived.as_str() == key,
+        "Saved private key does not match this client"
+    );
+    ensure_runtime(settings, &config)?;
+    let server_public = command(
+        "/usr/bin/wg",
+        &["show", &settings.interface, "public-key"],
+        None,
+    )?;
+    let psk = Zeroizing::new(peer.field("PresharedKey"));
+    render_profile(
+        settings,
+        &config,
+        private,
+        &server_public,
+        &addresses,
+        psk.as_deref(),
+    )
+}
+
 fn create(
     settings: &Settings,
     original: &str,
@@ -700,23 +828,14 @@ fn create(
     let server_private =
         Zeroizing::new(field(&config.header, "PrivateKey").context("Missing server PrivateKey")?);
     let server_public = command("/usr/bin/wg", &["pubkey"], Some(&server_private))?;
-    let mut credentials = Zeroizing::new(format!(
-        "[Interface]\nPrivateKey = {}\nAddress = {ip}/32\n",
-        private.as_str()
-    ));
-    if !settings.dns.is_empty() {
-        credentials.push_str(&format!("DNS = {}\n", settings.dns));
-    }
-    if let Some(mtu) = field(&config.header, "MTU") {
-        let mtu: u16 = mtu.parse().context("Invalid server MTU")?;
-        credentials.push_str(&format!("MTU = {mtu}\n"));
-    }
-    credentials.push_str(&format!(
-        "\n[Peer]\nPublicKey = {}\nEndpoint = {}\nAllowedIPs = {}\nPersistentKeepalive = 25\n",
-        server_public.as_str(),
-        settings.endpoint,
-        settings.client_allowed_ips
-    ));
+    let credentials = render_profile(
+        settings,
+        &config,
+        &private,
+        &server_public,
+        &format!("{ip}/32"),
+        None,
+    )?;
     config.peers.push(Peer {
         raw: format!(
             "\n[Peer]\n{NAME}{name}\nPublicKey = {}\nAllowedIPs = {ip}/32\n",
@@ -1148,6 +1267,8 @@ impl App {
                 colored("choose  ", TEXT),
                 bold("n ", GREEN),
                 colored("new  ", TEXT),
+                bold("x ", CYAN),
+                colored("export  ", TEXT),
                 bold("r ", CYAN),
                 colored("rename  ", TEXT),
                 bold("c ", VIOLET),
@@ -1179,6 +1300,11 @@ impl App {
                 (AMBER, "Disable client · Enter confirms · Esc cancels")
             } else if label.starts_with("ENABLE ") {
                 (GREEN, "Enable client · Enter confirms · Esc cancels")
+            } else if label.starts_with("Export ") {
+                (
+                    CYAN,
+                    "Export profile · Enter continues · Esc cancels · Ctrl+U clears",
+                )
             } else if label.to_lowercase().contains("description") {
                 (
                     VIOLET,
@@ -1217,6 +1343,55 @@ impl App {
         label: &str,
     ) -> Result<Option<String>> {
         self.prompt_prefilled(terminal, label, "", 80)
+    }
+
+    /// Prompt for a destination and send the selected peer's reconstructed
+    /// profile without changing WireGuard on either host.
+    fn deliver_profile(
+        &mut self,
+        terminal: &mut ratatui::DefaultTerminal,
+        selected: usize,
+    ) -> Result<()> {
+        let peer = &self.config.peers[selected];
+        let key = peer.key();
+        ensure!(
+            peer.enabled,
+            "Enable this client before exporting a usable profile"
+        );
+        ensure!(
+            self.metadata.data.private_key(&key).is_some(),
+            "No private key saved for this client"
+        );
+        let label = format!(
+            "Export {} on {}: SSH alias or user@host:",
+            peer.name(),
+            self.settings.interface
+        );
+        let Some(target) = self.prompt_prefilled(terminal, &label, "", 320)? else {
+            return Ok(());
+        };
+        delivery::validate_target(&target)?;
+        let Some(name) = self.prompt_prefilled(
+            terminal,
+            &format!("Export to {target}: tunnel name (Enter sends to ~/NAME.conf):"),
+            "wg-client",
+            32,
+        )?
+        else {
+            return Ok(());
+        };
+        let file = delivery::filename(&name)?;
+        let settings = self.settings.clone();
+        let original = self.original.clone();
+        let metadata = self.metadata.clone();
+        self.work(terminal, "Sending client profile over SSH", move || {
+            let profile = export_profile(&settings, &original, &metadata, &key)?;
+            delivery::send(&target, &name, &profile)
+        })?;
+        self.status = Status::success(format!(
+            "Delivered ~/{file}. On the client run:\nsudo wg-quick up ~/{file}"
+        ));
+        Ok(())
     }
     fn prompt_prefilled(
         &mut self,
@@ -1328,6 +1503,9 @@ impl App {
                             self.save_metadata(data)?;
                             self.status = Status::success("Description saved.");
                         }
+                    }
+                    KeyCode::Char('x') if selected < self.config.peers.len() => {
+                        self.deliver_profile(terminal, selected)?;
                     }
                     KeyCode::Char('r') if selected < self.config.peers.len() => {
                         if let Some(name) = self.prompt(terminal, "New client name:")? {
@@ -1444,7 +1622,7 @@ impl App {
 fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("wg-clients [--config PATH] [--interface NAME] [--check]\n\nRun with sudo. Default settings: /etc/wireguard/wg-clients.toml\n--check validates all configured interfaces without changing anything; --interface NAME limits it to one.\nUse Tab / Shift+Tab to switch configs in the TUI.\nDescriptions: /etc/wireguard/INTERFACE.clients.toml (keyed by public key).\n\nKeys: arrows/j/k select, n create, r rename, c description, e enable/disable, d delete, F5 refresh, q quit.\nNew profiles are printed after activation; client private keys are retained in root-only metadata and displayed below the public key.");
+        println!("wg-clients [--config PATH] [--interface NAME] [--check]\n\nRun with sudo. Default settings: /etc/wireguard/wg-clients.toml\n--check validates all configured interfaces without changing anything; --interface NAME limits it to one.\nUse Tab / Shift+Tab to switch configs in the TUI.\nDescriptions: /etc/wireguard/INTERFACE.clients.toml (keyed by public key).\n\nKeys: arrows/j/k select, n create, x export over SSH, r rename, c description, e enable/disable, d delete, F5 refresh, q quit.\nNew profiles are printed after activation; client private keys are retained in root-only metadata and displayed below the public key.");
         return Ok(());
     }
     let mut path = PathBuf::from("/etc/wireguard/wg-clients.toml");
@@ -1558,6 +1736,43 @@ mod tests {
             .unwrap()
             .interfaces
             .remove(0)
+    }
+    #[test]
+    fn exported_profile_contains_client_keys_and_addresses_without_server_secrets() {
+        let mut settings = settings();
+        settings.dns = "1.1.1.1,\n 2606:4700:4700::1111".into();
+        let original = config().replace(
+            "AllowedIPs=10.77.0.2",
+            "AllowedIPs=10.77.0.2/32, fd00::2/128",
+        );
+        let config = Config::parse(&original).unwrap();
+        let addresses = export_addresses(&config.peers[0]).unwrap();
+        let private = STANDARD.encode([4; 32]);
+        let server = STANDARD.encode([5; 32]);
+        let psk = STANDARD.encode([6; 32]);
+        let profile = render_profile(
+            &settings,
+            &config,
+            &private,
+            &server,
+            &addresses,
+            Some(&psk),
+        )
+        .unwrap();
+        assert_eq!(profile.as_str(), format!("[Interface]\nPrivateKey = {private}\nAddress = 10.77.0.2/32, fd00::2/128\nDNS = 1.1.1.1, 2606:4700:4700::1111\nMTU = 1300\n\n[Peer]\nPublicKey = {server}\nPresharedKey = {psk}\nEndpoint = vpn.example.com:51820\nAllowedIPs = 10.77.0.0/16\nPersistentKeepalive = 25\n"));
+    }
+
+    #[test]
+    fn export_rejects_routes_that_do_not_identify_one_client() {
+        for routes in [
+            "10.77.0.0/24",
+            "10.77.0.2/32, 10.77.0.3/32",
+            "fd00::2/128, fd00:1::/64",
+        ] {
+            let original =
+                config().replace("AllowedIPs=10.77.0.2", &format!("AllowedIPs={routes}"));
+            assert!(export_addresses(&Config::parse(&original).unwrap().peers[0]).is_err());
+        }
     }
     #[test]
     fn multiple_interface_settings_keep_independent_policies() {
